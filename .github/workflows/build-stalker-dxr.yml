@@ -29,7 +29,6 @@ jobs:
             throw "Vulkan SDK installer exited with code $($p.ExitCode)"
           }
 
-          # Fallback: se slangc.exe non fosse incluso nei componenti di default del Vulkan SDK, scarica la release ufficiale di Slang
           if (-not (Test-Path "$sdkBin\slangc.exe")) {
             Write-Host "slangc.exe not in default Vulkan SDK install, downloading official shader-slang release..."
             $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/shader-slang/slang/releases/latest" -Headers @{ "User-Agent" = "renodx-ci" }
@@ -46,29 +45,41 @@ jobs:
           $sdkBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "VULKAN_SDK=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-          Write-Host "Installed tools in ${sdkBin}:"
-          Get-ChildItem $sdkBin -Include "slangc.exe","glslang*.exe","spirv-*.exe" -Name
-
       - name: Setup MSVC x64
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: Configure CMake
+      - name: Ensure Ninja is available
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
-          cmake --preset vs-x64
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            $vsNinja = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio" -Filter "ninja.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($vsNinja) {
+              $vsNinja.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              Write-Host "Added VS Ninja: $($vsNinja.FullName)"
+            } else {
+              choco install ninja -y
+            }
+          } else {
+            Write-Host "Ninja found: $((Get-Command ninja).Source)"
+          }
 
-      - name: Build renodx-stalker_dxr
+      - name: Configure CMake (ninja-x64)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $cache = Get-ChildItem -Path . -Filter "CMakeCache.txt" -Recurse | Select-Object -First 1
-          if (-not $cache) { throw "CMakeCache.txt non trovato dopo Configure." }
-          $buildDir = $cache.DirectoryName
-          Write-Host "Using build directory: $buildDir"
-          cmake --build $buildDir --config Release --target renodx-stalker_dxr --parallel
+          cmake --preset ninja-x64
+
+      - name: Build stalker_dxr
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $targets = cmake --build --preset ninja-x64-release --target help
+          $match = $targets | Select-String -Pattern '^(renodx-)?stalker_dxr(:|$)' | Select-Object -First 1
+          $targetName = if ($match) { ($match.Line -split ':')[0].Trim() } else { "stalker_dxr" }
+          Write-Host "Building target: $targetName"
+          cmake --build --preset ninja-x64-release --target $targetName --parallel
 
       - name: Upload addon64 artifact
         uses: actions/upload-artifact@v4
