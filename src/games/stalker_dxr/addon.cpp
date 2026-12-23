@@ -132,4 +132,41 @@ renodx::utils::settings::Settings settings = {
           renodx::utils::settings::UpdateSetting("ToneMapPeakNits", 1000.f);
           renodx::utils::settings::UpdateSetting("ToneMapGameNits", 180.f);
           renodx::utils::settings::UpdateSetting("DecodeGamma", 2.25f);
-          renodx::utils::settings::UpdateSetting("ToneMapHueCorrection", 8
+          renodx::utils::settings::UpdateSetting("ToneMapHueCorrection", 85.f);
+          renodx::utils::settings::UpdateSetting("ColorGradeHighlightSaturation", 58.f);
+          renodx::utils::settings::UpdateSetting("ColorGradeBlowout", 22.f);
+          renodx::utils::settings::UpdateSetting("ShadowFloorProtect", 15.f);
+          renodx::utils::settings::UpdateSetting("BlackFloorTrim", 0.f);
+        },
+    },
+};
+
+}  // namespace
+
+extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX - S.T.A.L.K.E.R. X-Ray DXR";
+extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION =
+    "Native 16-bit scRGB HDR Mod for S.T.A.L.K.E.R. OGSR + X-Ray DXR Path Tracing";
+
+BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
+  switch (fdw_reason) {
+    case DLL_PROCESS_ATTACH:
+      if (!reshade::register_addon(h_module)) return FALSE;
+
+      // Promuove solo lo swapchain DX11 a RGBA16F + scRGB senza clonare
+      // le texture condivise D3D11<->D3D12 di xrDXR.dll.
+      renodx::mods::swapchain::swap_chain_proxy_pixel_shader = __swapchain_final;
+
+      renodx::mods::shader::force_pipeline_cloning = true;
+      renodx::mods::shader::expected_constant_buffer_index = 13;
+      break;
+    case DLL_PROCESS_DETACH:
+      reshade::unregister_addon(h_module);
+      break;
+  }
+
+  renodx::utils::settings::Use(fdw_reason, &settings);
+  renodx::mods::swapchain::Use(fdw_reason);
+  renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
+
+  return TRUE;
+}
