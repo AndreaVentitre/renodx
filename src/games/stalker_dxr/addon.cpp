@@ -39,7 +39,6 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Picco reale del pannello OLED (es. 1000 nits HGiG / Filmmaker).",
         .min = 200.f,
         .max = 4000.f,
-        .step = 10.f,
     },
     new renodx::utils::settings::Setting{
         .key = "ToneMapGameNits",
@@ -49,7 +48,6 @@ renodx::utils::settings::Settings settings = {
         .section = "Tone Mapping",
         .min = 80.f,
         .max = 400.f,
-        .step = 1.f,
     },
     new renodx::utils::settings::Setting{
         .key = "DecodeGamma",
