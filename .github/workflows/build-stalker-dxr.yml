@@ -12,6 +12,43 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Install Vulkan SDK & Slang (slangc, glslang, spirv-tools)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sdkRoot = "C:\VulkanSDK"
+          $sdkBin  = "$sdkRoot\Bin"
+          $sdkExe  = "$env:RUNNER_TEMP\vulkan-sdk.exe"
+
+          Write-Host "Downloading official LunarG Vulkan SDK..."
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe" -OutFile $sdkExe
+
+          Write-Host "Installing Vulkan SDK silently to $sdkRoot..."
+          $p = Start-Process -FilePath $sdkExe -ArgumentList "--root", $sdkRoot, "--accept-licenses", "--default-answer", "--confirm-command", "install" -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            throw "Vulkan SDK installer exited with code $($p.ExitCode)"
+          }
+
+          # Fallback: se slangc.exe non fosse incluso nei componenti di default del Vulkan SDK, scarica la release ufficiale di Slang
+          if (-not (Test-Path "$sdkBin\slangc.exe")) {
+            Write-Host "slangc.exe not in default Vulkan SDK install, downloading official shader-slang release..."
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/shader-slang/slang/releases/latest" -Headers @{ "User-Agent" = "renodx-ci" }
+            $asset = $rel.assets | Where-Object { $_.name -match 'windows-x86_64\.zip$' } | Select-Object -First 1
+            if (-not $asset) { throw "Could not find Slang Windows x86_64 zip asset." }
+            $slangZip = "$env:RUNNER_TEMP\slang.zip"
+            $slangDir = "$env:RUNNER_TEMP\slang"
+            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $slangZip
+            Expand-Archive -Path $slangZip -DestinationPath $slangDir -Force
+            $slangBin = (Get-ChildItem -Path $slangDir -Filter "slangc.exe" -Recurse | Select-Object -First 1).DirectoryName
+            Copy-Item -Path "$slangBin\*" -Destination $sdkBin -Force
+          }
+
+          $sdkBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "VULKAN_SDK=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          Write-Host "Installed tools in ${sdkBin}:"
+          Get-ChildItem $sdkBin -Include "slangc.exe","glslang*.exe","spirv-*.exe" -Name
+
       - name: Setup MSVC x64
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -20,26 +57,23 @@ jobs:
       - name: Configure CMake
         shell: pwsh
         run: |
-          cmake --list-presets
+          $ErrorActionPreference = "Stop"
           cmake --preset vs-x64
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "Preset vs-x64 fallito, provo configurazione diretta VS 2022 x64..."
-            cmake -B build/vs-x64 -G "Visual Studio 17 2022" -A x64
-          }
 
       - name: Build renodx-stalker_dxr
         shell: pwsh
         run: |
-          $buildDir = Get-ChildItem -Path build -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
-          $dir = if ($buildDir) { $buildDir.FullName } else { "build" }
-          Write-Host "Using build directory: $dir"
-          cmake --build $dir --config Release --target renodx-stalker_dxr --parallel
+          $ErrorActionPreference = "Stop"
+          $cache = Get-ChildItem -Path . -Filter "CMakeCache.txt" -Recurse | Select-Object -First 1
+          if (-not $cache) { throw "CMakeCache.txt non trovato dopo Configure." }
+          $buildDir = $cache.DirectoryName
+          Write-Host "Using build directory: $buildDir"
+          cmake --build $buildDir --config Release --target renodx-stalker_dxr --parallel
 
       - name: Upload addon64 artifact
         uses: actions/upload-artifact@v4
         with:
           name: renodx-stalker_dxr
           path: |
-            build/**/renodx-stalker_dxr.addon64
-            **/renodx-stalker_dxr.addon64
+            **/*stalker_dxr*.addon64
           if-no-files-found: error
