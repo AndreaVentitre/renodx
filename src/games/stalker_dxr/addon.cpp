@@ -115,22 +115,14 @@ renodx::utils::settings::Settings settings = {
         .label = "HDR Tone Mapping Engine",
         .section = "Tone Mapping & Display",
         .tooltip =
-            "Selects the native 16-bit scRGB HDR tone mapping engine:
-"
-            "- Off (Vanilla SDR): 1:1 original SDR output for accurate A/B comparison.
-"
-            "- Vanilla+ (Extended SDR): RECOMMENDED. Preserves the game's exact SDR shadows
-"
-            "  and midtones (respecting ACES/AgX/Khronos/Hable/GT in the F6 menu) while
-"
-            "  seamlessly extending highlights to display peak with a C-infinity Neutwo roll-off.
-"
-            "- RenoDRT: Official RenoDX engine (Daniele Evo / Neutwo / ITU-R BT.2408 Hermite).
-"
-            "- PsychoV30 (Physiological LMS): Cone-response model (Stockman-Sharpe LMS) with
-"
-            "  exact BT.2020 volume projection for maximum photographic realism.
-"
+            "Selects the native 16-bit scRGB HDR tone mapping engine:\n"
+            "- Off (Vanilla SDR): 1:1 original SDR output for accurate A/B comparison.\n"
+            "- Vanilla+ (Extended SDR): RECOMMENDED. Preserves the game's exact SDR shadows\n"
+            "  and midtones (respecting ACES/AgX/Khronos/Hable/GT in the F6 menu) while\n"
+            "  seamlessly extending highlights to display peak with a C-infinity Neutwo roll-off.\n"
+            "- RenoDRT: Official RenoDX engine (Daniele Evo / Neutwo / ITU-R BT.2408 Hermite).\n"
+            "- PsychoV30 (Physiological LMS): Cone-response model (Stockman-Sharpe LMS) with\n"
+            "  exact BT.2020 volume projection for maximum photographic realism.\n"
             "- ACES 1.3 (RGC+RRT+ODT): Full cinematic ACES 1.3 pipeline calibrated to Peak Nits.",
         .labels = {
             "Off (Vanilla SDR)",
@@ -148,12 +140,9 @@ renodx::utils::settings::Settings settings = {
         .label = "RenoDRT Tone Curve",
         .section = "Tone Mapping & Display",
         .tooltip =
-            "Highlight compression curve used by the RenoDRT engine:
-"
-            "- Daniele Evo: Smooth, balanced cinematic highlight roll-off.
-"
-            "- Neutwo: Neutral midtones with more direct highlight punch.
-"
+            "Highlight compression curve used by the RenoDRT engine:\n"
+            "- Daniele Evo: Smooth, balanced cinematic highlight roll-off.\n"
+            "- Neutwo: Neutral midtones with more direct highlight punch.\n"
             "- Hermite Spline (BT.2408): Broadcast-standard ITU-R BT.2408 spline roll-off.",
         .labels = {"Daniele Evo", "Neutwo", "Hermite Spline (BT.2408)"},
         .is_enabled = IsRenoDrtActive,
@@ -166,12 +155,9 @@ renodx::utils::settings::Settings settings = {
         .label = "Peak Brightness (Nits)",
         .section = "Tone Mapping & Display",
         .tooltip =
-            "Set this to your display's true peak luminance in nits (e.g., 1500 nits for
-"
-            "LG OLED G-series in HGiG, 800-1000 nits for standard HDR OLEDs).
-"
-            "All HDR engines converge smoothly to this exact value with zero clipping.
-"
+            "Set this to your display's true peak luminance in nits (e.g., 1500 nits for\n"
+            "LG OLED G-series in HGiG, 800-1000 nits for standard HDR OLEDs).\n"
+            "All HDR engines converge smoothly to this exact value with zero clipping.\n"
             "Note: Switching creative presets below preserves your calibrated Peak Nits.",
         .min = 200.f,
         .max = 4000.f,
@@ -184,10 +170,8 @@ renodx::utils::settings::Settings settings = {
         .label = "Game Paper White (Nits)",
         .section = "Tone Mapping & Display",
         .tooltip =
-            "Diffuse reference white brightness for the 3D world (ITU-R BT.2408 = 203 nits).
-"
-            "Lowering it (e.g., 170-185 nits) increases dynamic headroom toward Peak Nits,
-"
+            "Diffuse reference white brightness for the 3D world (ITU-R BT.2408 = 203 nits).\n"
+            "Lowering it (e.g., 170-185 nits) increases dynamic headroom toward Peak Nits,\n"
             "making campfires, sunlight, and lamps pop dramatically in a dark room.",
         .min = 80.f,
         .max = 400.f,
@@ -199,10 +183,8 @@ renodx::utils::settings::Settings settings = {
         .label = "UI / HUD / PDA Brightness (Nits)",
         .section = "Tone Mapping & Display",
         .tooltip =
-            "Controls 2D HUD, crosshair, PDA, inventory, and menu brightness INDEPENDENTLY
-"
-            "from the 3D scene (without affecting 3D Paper White or Peak Nits).
-"
+            "Controls 2D HUD, crosshair, PDA, inventory, and menu brightness INDEPENDENTLY\n"
+            "from the 3D scene (without affecting 3D Paper White or Peak Nits).\n"
             "140-180 nits keeps static HUD elements comfortable and OLED burn-in friendly.",
         .min = 80.f,
         .max = 400.f,
@@ -215,14 +197,10 @@ renodx::utils::settings::Settings settings = {
         .label = "Gamma Correction (EOTF)",
         .section = "Tone Mapping & Display",
         .tooltip =
-            "Reference RenoDX gamma correction with automatic peak pre-compensation
-"
-            "(keeps Peak Nits strictly locked without over-brightening highlights):
-"
-            "- sRGB (None): Slightly lifted near-black shadows (piecewise sRGB curve).
-"
-            "- Gamma 2.2 (PC Standard): RECOMMENDED. Matches true PC SDR monitor rendering.
-"
+            "Reference RenoDX gamma correction with automatic peak pre-compensation\n"
+            "(keeps Peak Nits strictly locked without over-brightening highlights):\n"
+            "- sRGB (None): Slightly lifted near-black shadows (piecewise sRGB curve).\n"
+            "- Gamma 2.2 (PC Standard): RECOMMENDED. Matches true PC SDR monitor rendering.\n"
             "- Gamma 2.4 (BT.1886): Deeper, cinematic shadow density for pitch-black rooms.",
         .labels = {"sRGB (None)", "Gamma 2.2 (PC Standard)", "Gamma 2.4 (BT.1886)"},
         .is_enabled = IsHdrActive,
@@ -238,8 +216,7 @@ renodx::utils::settings::Settings settings = {
         .label = "Exposure",
         .section = "HDR Color Grading",
         .tooltip =
-            "Global linear light multiplier applied before tone mapping (1.00 = neutral).
-"
+            "Global linear light multiplier applied before tone mapping (1.00 = neutral).\n"
             "Scales scene brightness proportionally without lifting true 0.0 OLED black.",
         .min = 0.50f,
         .max = 2.00f,
@@ -253,10 +230,8 @@ renodx::utils::settings::Settings settings = {
         .label = "Highlights",
         .section = "HDR Color Grading",
         .tooltip =
-            "Expands or attenuates highlights above 18% mid-gray only (50 = neutral).
-"
-            "Values above 50 (e.g., 55-64) accentuate sun shafts, sky, speculars, campfires,
-"
+            "Expands or attenuates highlights above 18% mid-gray only (50 = neutral).\n"
+            "Values above 50 (e.g., 55-64) accentuate sun shafts, sky, speculars, campfires,\n"
             "and anomalies up to Peak Nits while keeping SDR midtones faithful.",
         .max = 100.f,
         .is_enabled = IsHdrActive,
@@ -269,10 +244,8 @@ renodx::utils::settings::Settings settings = {
         .label = "Shadows",
         .section = "HDR Color Grading",
         .tooltip =
-            "Adjusts shadow depth below 18% mid-gray (50 = neutral).
-"
-            "Below 50 (e.g., 44-48) anchors shadows more firmly for OLED depth;
-"
+            "Adjusts shadow depth below 18% mid-gray (50 = neutral).\n"
+            "Below 50 (e.g., 44-48) anchors shadows more firmly for OLED depth;\n"
             "above 50 opens dark interiors without raising pure 0.0 black.",
         .max = 100.f,
         .is_enabled = IsHdrActive,
@@ -285,8 +258,7 @@ renodx::utils::settings::Settings settings = {
         .label = "Contrast",
         .section = "HDR Color Grading",
         .tooltip =
-            "Perceptual contrast pivoted around 18% mid-gray (50 = neutral, faithful to SDR).
-"
+            "Perceptual contrast pivoted around 18% mid-gray (50 = neutral, faithful to SDR).\n"
             "Increases or softens tonal separation between shadows and highlights.",
         .max = 100.f,
         .is_enabled = IsHdrActive,
@@ -299,8 +271,7 @@ renodx::utils::settings::Settings settings = {
         .label = "Saturation",
         .section = "HDR Color Grading",
         .tooltip =
-            "Global color intensity in perceptual color space (50 = neutral, original SDR
-"
+            "Global color intensity in perceptual color space (50 = neutral, original SDR\n"
             "palette). Preserves natural hues and Wide Color Gamut headroom without clipping.",
         .max = 100.f,
         .is_enabled = IsHdrActive,
@@ -318,14 +289,10 @@ renodx::utils::settings::Settings settings = {
         .label = "Hue Processor",
         .section = "HDR Color Science & OLED",
         .tooltip =
-            "Perceptual color space used for high-luminance hue restoration:
-"
-            "- OKLab: Fast, balanced, and very natural across midtones.
-"
-            "- ICtCp (PQ HDR): RECOMMENDED. Native HDR PQ color space, excels at preserving
-"
-            "  accurate fire, lamp, and anomaly hues at 500-1500+ nits.
-"
+            "Perceptual color space used for high-luminance hue restoration:\n"
+            "- OKLab: Fast, balanced, and very natural across midtones.\n"
+            "- ICtCp (PQ HDR): RECOMMENDED. Native HDR PQ color space, excels at preserving\n"
+            "  accurate fire, lamp, and anomaly hues at 500-1500+ nits.\n"
             "- Darktable UCS: Highest perceptual hue fidelity (slightly heavier on GPU).",
         .labels = {"OKLab", "ICtCp (PQ HDR)", "Darktable UCS"},
         .is_enabled = IsHdrActive,
@@ -337,10 +304,8 @@ renodx::utils::settings::Settings settings = {
         .label = "Hue Correction",
         .section = "HDR Color Science & OLED",
         .tooltip =
-            "Strength of perceptual hue restoration after HDR compression (0 = off, 100 = full).
-"
-            "Values around 75-90 keep campfires, explosions, and sunsets rich amber-orange
-"
+            "Strength of perceptual hue restoration after HDR compression (0 = off, 100 = full).\n"
+            "Values around 75-90 keep campfires, explosions, and sunsets rich amber-orange\n"
             "instead of shifting toward acid yellow at high luminance.",
         .max = 100.f,
         .is_enabled = IsHdrActive,
@@ -353,10 +318,8 @@ renodx::utils::settings::Settings settings = {
         .label = "Highlight Saturation",
         .section = "HDR Color Science & OLED",
         .tooltip =
-            "Targeted saturation for HDR highlights only (50 = neutral).
-"
-            "Values around 52-60 keep campfires, electrical arcs, and anomalies rich and
-"
+            "Targeted saturation for HDR highlights only (50 = neutral).\n"
+            "Values around 52-60 keep campfires, electrical arcs, and anomalies rich and\n"
             "luminous without washing out prematurely to white.",
         .max = 100.f,
         .is_enabled = IsHdrActive,
@@ -369,10 +332,8 @@ renodx::utils::settings::Settings settings = {
         .label = "Highlight Roll-Off / Blowout",
         .section = "HDR Color Science & OLED",
         .tooltip =
-            "Natural film-like highlight desaturation toward white near peak luminance.
-"
-            "0 = full chroma all the way to Peak Nits;
-"
+            "Natural film-like highlight desaturation toward white near peak luminance.\n"
+            "0 = full chroma all the way to Peak Nits;\n"
             "18-28 = realistic organic roll-off on the sun, halogens, and lightning.",
         .max = 100.f,
         .is_enabled = IsHdrActive,
@@ -385,10 +346,8 @@ renodx::utils::settings::Settings settings = {
         .label = "Flare / Anti-Glare (Denoiser Haze)",
         .section = "HDR Color Science & OLED",
         .tooltip =
-            "Removes subtle near-black gray haze introduced by path-tracing denoising
-"
-            "without altering midtones or highlights (0 = off).
-"
+            "Removes subtle near-black gray haze introduced by path-tracing denoising\n"
+            "without altering midtones or highlights (0 = off).\n"
             "Values around 10-25 deliver crisp, clean OLED blacks at night and indoors.",
         .max = 100.f,
         .is_enabled = IsHdrActive,
@@ -401,10 +360,8 @@ renodx::utils::settings::Settings settings = {
         .label = "Near-Black Detail (OLED)",
         .section = "HDR Color Science & OLED",
         .tooltip =
-            "Selective micro-lift strictly just above black (0.0005-0.05) to prevent OLED
-"
-            "near-black crush in bunkers and underground labs.
-"
+            "Selective micro-lift strictly just above black (0.0005-0.05) to prevent OLED\n"
+            "near-black crush in bunkers and underground labs.\n"
             "True 0.0 black remains strictly untouched (pixels fully off).",
         .max = 100.f,
         .is_enabled = IsHdrActive,
@@ -417,10 +374,8 @@ renodx::utils::settings::Settings settings = {
         .label = "OLED Black Floor Trim",
         .section = "HDR Color Science & OLED",
         .tooltip =
-            "Fine final output black-level offset (-5 .. +5).
-"
-            "0 = neutral; negative values (-1/-2) trim any residual raised black floor;
-"
+            "Fine final output black-level offset (-5 .. +5).\n"
+            "0 = neutral; negative values (-1/-2) trim any residual raised black floor;\n"
             "positive values gently lift the very bottom of the shadow floor.",
         .min = -5.f,
         .max = 5.f,
@@ -435,12 +390,9 @@ renodx::utils::settings::Settings settings = {
         .label = "BT.2020 Gamut Mapping (WCG)",
         .section = "HDR Color Science & OLED",
         .tooltip =
-            "Handles Wide Color Gamut colors beyond Rec.709 (DCI-P3 / BT.2020):
-"
-            "- Hard Clamp BT.2020: Hard-clips out-of-gamut channels (may cause mild banding).
-"
-            "- Perceptual BT.2020 (Recommended): Smoothly compresses extreme primaries at
-"
+            "Handles Wide Color Gamut colors beyond Rec.709 (DCI-P3 / BT.2020):\n"
+            "- Hard Clamp BT.2020: Hard-clips out-of-gamut channels (may cause mild banding).\n"
+            "- Perceptual BT.2020 (Recommended): Smoothly compresses extreme primaries at\n"
             "  constant luminance while unlocking full OLED DCI-P3/BT.2020 color volume.",
         .labels = {"Hard Clamp BT.2020", "Perceptual BT.2020 (Recommended)"},
         .is_enabled = IsHdrActive,
@@ -456,10 +408,8 @@ renodx::utils::settings::Settings settings = {
         .label = "HDR Bloom Intensity (%)",
         .section = "Effects & Film Grain",
         .tooltip =
-            "Scales X-Ray DXR's native 5-mip HDR bloom (100 = original).
-"
-            "On high-peak HDR displays (1000-1500+ nits), lowering bloom slightly (80-95%)
-"
+            "Scales X-Ray DXR's native 5-mip HDR bloom (100 = original).\n"
+            "On high-peak HDR displays (1000-1500+ nits), lowering bloom slightly (80-95%)\n"
             "makes bright lights crisper and less hazy while preserving natural glow.",
         .min = 0.f,
         .max = 200.f,
@@ -474,12 +424,9 @@ renodx::utils::settings::Settings settings = {
         .label = "Film Grain Type",
         .section = "Effects & Film Grain",
         .tooltip =
-            "- Original X-Ray DXR: Uses the game's built-in Film Grain setting (F6 menu).
-"
-            "- RenoDX Perceptual (Kodak/Bartleson): Replaces grain with physically modeled
-"
-            "  35mm film grain (zero noise in pure OLED black, fine texture in midtones,
-"
+            "- Original X-Ray DXR: Uses the game's built-in Film Grain setting (F6 menu).\n"
+            "- RenoDX Perceptual (Kodak/Bartleson): Replaces grain with physically modeled\n"
+            "  35mm film grain (zero noise in pure OLED black, fine texture in midtones,\n"
             "  clean and transparent on bright HDR highlights).",
         .labels = {"Original X-Ray DXR", "RenoDX Perceptual (Kodak/Bartleson)"},
         .is_enabled = IsHdrActive,
@@ -491,13 +438,12 @@ renodx::utils::settings::Settings settings = {
         .label = "RenoDX Film Grain Strength (%)",
         .section = "Effects & Film Grain",
         .tooltip =
-            "Intensity of RenoDX Perceptual Film Grain (0 = off, 20-35 = subtle and natural,
-"
+            "Intensity of RenoDX Perceptual Film Grain (0 = off, 20-35 = subtle and natural,\n"
             "50+ = heavier 35mm stock). Active only when 'RenoDX Perceptual' is selected.",
         .max = 100.f,
         .is_enabled = []() { return IsHdrActive() && shader_injection.custom_film_grain_type >= 0.5f; },
-        .is_visible = []() { return shader_injection.custom_film_grain_type >= 0.5f; },
         .parse = [](float v) { return v * 0.01f; },
+        .is_visible = []() { return shader_injection.custom_film_grain_type >= 0.5f; },
     },
 
     // =========================================================================
@@ -511,16 +457,11 @@ renodx::utils::settings::Settings settings = {
         .label = "HDR Diagnostic Mode",
         .section = "Diagnostics & Verification",
         .tooltip =
-            "Real-time visualizers to verify HDR signal accuracy:
-"
-            "- Off (Normal): Standard HDR rendering.
-"
-            "- Split-Screen A/B: Left = Vanilla SDR (203 nits) | Right = Native HDR.
-"
-            "- Luminance Heatmap (Nits): Black = 0 nits | Gray = SDR (<=PW) | Blue/Cyan = 203-400 |
-"
-            "  Green/Yellow = 400-800 | Orange/Red = 800-Peak | Magenta = Over-Peak.
-"
+            "Real-time visualizers to verify HDR signal accuracy:\n"
+            "- Off (Normal): Standard HDR rendering.\n"
+            "- Split-Screen A/B: Left = Vanilla SDR (203 nits) | Right = Native HDR.\n"
+            "- Luminance Heatmap (Nits): Black = 0 nits | Gray = SDR (<=PW) | Blue/Cyan = 203-400 |\n"
+            "  Green/Yellow = 400-800 | Orange/Red = 800-Peak | Magenta = Over-Peak.\n"
             "- WCG Gamut Visualizer: Highlights pixels actively using DCI-P3 / BT.2020 (>Rec.709).",
         .labels = {
             "Off (Normal)",
@@ -540,8 +481,8 @@ renodx::utils::settings::Settings settings = {
         .min = 5.f,
         .max = 95.f,
         .is_enabled = []() { return IsHdrActive() && shader_injection.debug_mode > 0.5f && shader_injection.debug_mode < 1.5f; },
-        .is_visible = []() { return shader_injection.debug_mode > 0.5f && shader_injection.debug_mode < 1.5f; },
         .parse = [](float v) { return v * 0.01f; },
+        .is_visible = []() { return shader_injection.debug_mode > 0.5f && shader_injection.debug_mode < 1.5f; },
     },
 
     // =========================================================================
@@ -553,10 +494,8 @@ renodx::utils::settings::Settings settings = {
         .section = "Calibrated Presets",
         .group = "presets",
         .tooltip =
-            "RECOMMENDED: Faithfully reproduces original SDR midtones and colors
-"
-            "(Vanilla+, Contrast 50, Saturation 50, Gamma 2.2) while extending deep OLED
-"
+            "RECOMMENDED: Faithfully reproduces original SDR midtones and colors\n"
+            "(Vanilla+, Contrast 50, Saturation 50, Gamma 2.2) while extending deep OLED\n"
             "blacks (Shadows 47, Flare 12) and accentuating highlights (Highlights 56) to Peak Nits.",
         .on_change = []() {
           ApplyPreset(1.f, 203.f, 180.f, 1.f, 1.f, 80.f, 100.f,
@@ -569,10 +508,8 @@ renodx::utils::settings::Settings settings = {
         .section = "Calibrated Presets",
         .group = "presets",
         .tooltip =
-            "Maximum natural realism and color accuracy: uses the physiological PsychoV30
-"
-            "cone-response model (Stockman-Sharpe LMS) with exact BT.2020 volume mapping,
-"
+            "Maximum natural realism and color accuracy: uses the physiological PsychoV30\n"
+            "cone-response model (Stockman-Sharpe LMS) with exact BT.2020 volume mapping,\n"
             "tightened bloom (90%), Flare 15, and completely organic highlight transitions.",
         .on_change = []() {
           ApplyPreset(3.f, 203.f, 175.f, 1.f, 1.f, 75.f, 90.f,
@@ -585,10 +522,8 @@ renodx::utils::settings::Settings settings = {
         .section = "Calibrated Presets",
         .group = "presets",
         .tooltip =
-            "Signature RenoDX reference look: official RenoDRT (Daniele Evo) engine with
-"
-            "anchored 18% mid-gray, ICtCp PQ hue protection, Flare 18 for sculpted OLED
-"
+            "Signature RenoDX reference look: official RenoDRT (Daniele Evo) engine with\n"
+            "anchored 18% mid-gray, ICtCp PQ hue protection, Flare 18 for sculpted OLED\n"
             "blacks, and silky-smooth highlight roll-off to display peak.",
         .on_change = []() {
           ApplyPreset(2.f, 203.f, 175.f, 1.f, 1.f, 80.f, 95.f,
@@ -601,10 +536,8 @@ renodx::utils::settings::Settings settings = {
         .section = "Calibrated Presets",
         .group = "presets",
         .tooltip =
-            "Maximum dynamic punch on high-brightness OLEDs: 185-nit Paper White for huge
-"
-            "highlight headroom, 165-nit UI, boosted Highlights (64), vivid campfires and
-"
+            "Maximum dynamic punch on high-brightness OLEDs: 185-nit Paper White for huge\n"
+            "highlight headroom, 165-nit UI, boosted Highlights (64), vivid campfires and\n"
             "anomalies (58), Flare 20, and 90% bloom for razor-sharp light sources.",
         .on_change = []() {
           ApplyPreset(1.f, 185.f, 165.f, 1.f, 1.f, 82.f, 90.f,
@@ -617,10 +550,8 @@ renodx::utils::settings::Settings settings = {
         .section = "Calibrated Presets",
         .group = "presets",
         .tooltip =
-            "Tuned for pitch-black room viewing with the bleak 2007 SoC atmosphere:
-"
-            "Native ACES 1.3, Gamma 2.4 (BT.1886), 170-nit Paper White, 150-nit UI,
-"
+            "Tuned for pitch-black room viewing with the bleak 2007 SoC atmosphere:\n"
+            "Native ACES 1.3, Gamma 2.4 (BT.1886), 170-nit Paper White, 150-nit UI,\n"
             "slightly desaturated midtones (48), and piercing flashlights/lightning to peak.",
         .on_change = []() {
           ApplyPreset(4.f, 170.f, 150.f, 2.f, 1.f, 85.f, 85.f,
@@ -633,10 +564,8 @@ renodx::utils::settings::Settings settings = {
         .section = "Calibrated Presets",
         .group = "presets",
         .tooltip =
-            "Ideal for dark labs (X-18, X-16, Agroprom), nights without NVG, or bright rooms:
-"
-            "gently lifts near-black detail (Shadows 54, Near-Black 35, 220-nit Paper White,
-"
+            "Ideal for dark labs (X-18, X-16, Agroprom), nights without NVG, or bright rooms:\n"
+            "gently lifts near-black detail (Shadows 54, Near-Black 35, 220-nit Paper White,\n"
             "Flare 0) while preserving pure 0.0 black and full HDR peak highlights.",
         .on_change = []() {
           ApplyPreset(1.f, 220.f, 180.f, 1.f, 0.f, 80.f, 95.f,
@@ -649,10 +578,8 @@ renodx::utils::settings::Settings settings = {
         .section = "Calibrated Presets",
         .group = "presets",
         .tooltip =
-            "100% neutral baseline with zero color grading adjustments (all sliders at 50/1.00,
-"
-            "Flare 0, Near-Black 0, Gamma 2.2, 203-nit UI). Ideal for inspecting raw Path Tracing
-"
+            "100% neutral baseline with zero color grading adjustments (all sliders at 50/1.00,\n"
+            "Flare 0, Near-Black 0, Gamma 2.2, 203-nit UI). Ideal for inspecting raw Path Tracing\n"
             "HDR output or building your own custom calibration from scratch.",
         .on_change = []() {
           ApplyPreset(1.f, 203.f, 203.f, 1.f, 1.f, 75.f, 100.f,
