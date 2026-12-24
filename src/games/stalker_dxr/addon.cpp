@@ -1,6 +1,9 @@
 #define ImTextureID ImU64
 #define DEBUG_LEVEL_0
 
+#include <atomic>
+#include <cmath>
+
 #include <deps/imgui/imgui.h>
 #include <include/reshade.hpp>
 
@@ -11,17 +14,44 @@
 #include "../../utils/settings.hpp"
 #include "./shared.h"
 
-static_assert(sizeof(ShaderInjectData) == 24 * sizeof(float),
-              "ShaderInjectData must stay 24 floats (6 float4) for D3D12 root signature budget.");
+static_assert(sizeof(ShaderInjectData) == 28 * sizeof(float),
+              "ShaderInjectData must stay 28 floats (7 float4) for D3D12 root signature budget.");
 
 namespace {
 
 ShaderInjectData shader_injection = {};
+float current_settings_mode = 0.f;  // 0 = Simple, 1 = Advanced
+
+std::atomic<uint64_t> g_tonemap_dispatch_count = 0;
+std::atomic<bool> g_display_info_valid = false;
+std::atomic<bool> g_display_hdr_enabled = false;
+std::atomic<float> g_detected_peak_nits = 0.f;
+std::atomic<float> g_detected_sdr_white_nits = 203.f;
 
 renodx::mods::shader::CustomShaders custom_shaders = {
-    // Hash of bin_x64\dxr_shaders\tonemap_cs.cso (X-Ray DXR Path Tracing)
-    CustomShaderEntry(0x276C52D2),
+    // Hash of bin_x64\dxr_shaders\tonemap_cs.cso (X-Ray DXR Path Tracing v0.1-beta)
+    CustomShaderEntryCallback(0x276C52D2, [](reshade::api::command_list*) {
+      g_tonemap_dispatch_count.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }),
 };
+
+void OnInitSwapchainInfo(reshade::api::swapchain* swapchain, bool /*resize*/) {
+  if (swapchain == nullptr) return;
+  if (swapchain->get_device()->get_api() == reshade::api::device_api::d3d12) return;
+
+  const auto info = renodx::utils::swapchain::GetDisplayInfo(swapchain, false);
+  if (info.output_desc.has_value()) {
+    g_display_hdr_enabled.store(info.hdr_enabled, std::memory_order_relaxed);
+    if (info.peak_nits >= 200.f && info.peak_nits <= 10000.f) {
+      g_detected_peak_nits.store(std::round(info.peak_nits), std::memory_order_relaxed);
+    }
+    if (info.sdr_white_nits >= 80.f && info.sdr_white_nits <= 480.f) {
+      g_detected_sdr_white_nits.store(std::round(info.sdr_white_nits), std::memory_order_relaxed);
+    }
+    g_display_info_valid.store(true, std::memory_order_relaxed);
+  }
+}
 
 // Applies a creative HDR preset while preserving the user's calibrated Peak Brightness (Nits).
 void ApplyPreset(
@@ -46,6 +76,10 @@ void ApplyPreset(
     float film_grain_str,
     float reno_drt_method,
     float gamut_compression,
+    float nvg_peak_mult = 115.f,
+    float custom_vignette = 100.f,
+    float custom_ca = 100.f,
+    float output_dither = 1.f,
     float debug_mode = 0.f) {
   renodx::utils::settings::UpdateSetting("ToneMapType", tone_map_type);
   renodx::utils::settings::UpdateSetting("ToneMapGameNits", game_nits);
@@ -68,6 +102,10 @@ void ApplyPreset(
   renodx::utils::settings::UpdateSetting("CustomFilmGrainStrength", film_grain_str);
   renodx::utils::settings::UpdateSetting("RenoDRTMethod", reno_drt_method);
   renodx::utils::settings::UpdateSetting("GamutCompression", gamut_compression);
+  renodx::utils::settings::UpdateSetting("NvgPeakMult", nvg_peak_mult);
+  renodx::utils::settings::UpdateSetting("CustomVignette", custom_vignette);
+  renodx::utils::settings::UpdateSetting("CustomChromaticAberration", custom_ca);
+  renodx::utils::settings::UpdateSetting("OutputDither", output_dither);
   renodx::utils::settings::UpdateSetting("DebugMode", debug_mode);
 }
 
@@ -96,14 +134,75 @@ void OnPresetOff() {
       0.f,    // Film Grain Strength
       0.f,    // RenoDRT Curve
       0.f,    // Gamut Compression
+      100.f,  // NVG Peak Ceiling: 100% SDR
+      100.f,  // Vignette: 100% Vanilla
+      100.f,  // Chromatic Aberration: 100% Vanilla
+      0.f,    // Output Dithering: Off
       0.f     // Diagnostics: Off
   );
 }
 
 bool IsHdrActive() { return shader_injection.tone_map_type >= 0.5f; }
+bool IsAdvancedMode() { return current_settings_mode >= 0.5f; }
 bool IsRenoDrtActive() { return shader_injection.tone_map_type > 1.5f && shader_injection.tone_map_type < 2.5f; }
 
 renodx::utils::settings::Settings settings = {
+    // =========================================================================
+    // TOP STICKY STATUS & VIEW MODE
+    // =========================================================================
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+        .can_reset = false,
+        .label = "RuntimeStatus",
+        .on_draw = []() {
+          const uint64_t dispatches = g_tonemap_dispatch_count.load(std::memory_order_relaxed);
+          if (dispatches > 0) {
+            ImGui::TextColored(ImVec4(0.32f, 0.90f, 0.45f, 1.0f),
+                               "X-Ray DXR Tonemap (0x276C52D2): ACTIVE");
+          } else {
+            ImGui::TextColored(ImVec4(1.00f, 0.74f, 0.22f, 1.0f),
+                               "X-Ray DXR Tonemap (0x276C52D2): Waiting for 3D scene (or check xrDXR.dll version)");
+          }
+
+          if (g_display_info_valid.load(std::memory_order_relaxed)) {
+            const bool hdr_on = g_display_hdr_enabled.load(std::memory_order_relaxed);
+            const float det_peak = g_detected_peak_nits.load(std::memory_order_relaxed);
+            const float det_sdr = g_detected_sdr_white_nits.load(std::memory_order_relaxed);
+            if (hdr_on) {
+              if (det_peak >= 200.f) {
+                ImGui::TextColored(ImVec4(0.45f, 0.82f, 1.00f, 1.0f),
+                                   "Windows HDR: ON  |  Display EDID/Calibration Peak: %.0f nits  |  SDR White: %.0f nits",
+                                   det_peak, det_sdr);
+              } else {
+                ImGui::TextColored(ImVec4(0.45f, 0.82f, 1.00f, 1.0f),
+                                   "Windows HDR: ON  |  SDR White: %.0f nits", det_sdr);
+              }
+            } else {
+              ImGui::TextColored(ImVec4(1.00f, 0.35f, 0.35f, 1.0f),
+                                 "Windows HDR: OFF  -  Enable HDR in Windows Display Settings!");
+            }
+          }
+          return false;
+        },
+        .is_global = true,
+        .is_sticky = true,
+    },
+    new renodx::utils::settings::Setting{
+        .key = "SettingsMode",
+        .binding = &current_settings_mode,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .can_reset = false,
+        .label = "Settings Mode",
+        .tooltip =
+            "- Simple: Shows essential HDR calibration, color grading, and curated presets.\n"
+            "- Advanced: Reveals Hue Processor, Flare, Near-Black OLED tuning, BT.2020 Gamut\n"
+            "  Mapping, 10-Bit Dithering, Bloom/NVG/Vignette/CA overrides, Film Grain & Diagnostics.",
+        .labels = {"Simple", "Advanced"},
+        .is_global = true,
+        .is_sticky = true,
+    },
+
     // =========================================================================
     // SECTION 1: TONE MAPPING & DISPLAY CALIBRATION
     // =========================================================================
@@ -119,7 +218,7 @@ renodx::utils::settings::Settings settings = {
             "- Off (Vanilla SDR): 1:1 original SDR output for accurate A/B comparison.\n"
             "- Vanilla+ (Extended SDR): RECOMMENDED. Preserves the game's exact SDR shadows\n"
             "  and midtones (respecting ACES/AgX/Khronos/Hable/GT in the F6 menu) while\n"
-            "  seamlessly extending highlights to display peak with a C-infinity Neutwo roll-off.\n"
+            "  seamlessly extending highlights to display peak with a C1-continuous roll-off.\n"
             "- RenoDRT: Official RenoDX engine (Daniele Evo / Neutwo / ITU-R BT.2408 Hermite).\n"
             "- PsychoV30 (Physiological LMS): Cone-response model (Stockman-Sharpe LMS) with\n"
             "  exact BT.2020 volume projection for maximum photographic realism.\n"
@@ -164,6 +263,29 @@ renodx::utils::settings::Settings settings = {
         .is_enabled = IsHdrActive,
     },
     new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
+        .label = "Auto-Detect Display Peak & Paper White",
+        .section = "Tone Mapping & Display",
+        .tooltip =
+            "Reads your display's Peak Luminance and Windows SDR Content Brightness from\n"
+            "Windows HDR Calibration / EDID and applies them to Peak Brightness and Game Paper White.",
+        .is_enabled = []() {
+          return IsHdrActive()
+                 && g_display_info_valid.load(std::memory_order_relaxed)
+                 && g_display_hdr_enabled.load(std::memory_order_relaxed);
+        },
+        .on_change = []() {
+          const float det_peak = g_detected_peak_nits.load(std::memory_order_relaxed);
+          const float det_sdr = g_detected_sdr_white_nits.load(std::memory_order_relaxed);
+          if (det_peak >= 200.f && det_peak <= 4000.f) {
+            renodx::utils::settings::UpdateSetting("ToneMapPeakNits", det_peak);
+          }
+          if (det_sdr >= 80.f && det_sdr <= 400.f) {
+            renodx::utils::settings::UpdateSetting("ToneMapGameNits", det_sdr);
+          }
+        },
+    },
+    new renodx::utils::settings::Setting{
         .key = "ToneMapGameNits",
         .binding = &shader_injection.diffuse_white_nits,
         .default_value = 203.f,
@@ -184,7 +306,7 @@ renodx::utils::settings::Settings settings = {
         .section = "Tone Mapping & Display",
         .tooltip =
             "Controls 2D HUD, crosshair, PDA, inventory, and menu brightness INDEPENDENTLY\n"
-            "from the 3D scene (without affecting 3D Paper White or Peak Nits).\n"
+            "from the 3D scene (without affecting 3D Paper White, 3D Gamma, or Peak Nits).\n"
             "140-180 nits keeps static HUD elements comfortable and OLED burn-in friendly.",
         .min = 80.f,
         .max = 400.f,
@@ -194,11 +316,11 @@ renodx::utils::settings::Settings settings = {
         .binding = &shader_injection.gamma_correction,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 1.f,
-        .label = "Gamma Correction (EOTF)",
+        .label = "3D Gamma Correction (EOTF)",
         .section = "Tone Mapping & Display",
         .tooltip =
-            "Reference RenoDX gamma correction with automatic peak pre-compensation\n"
-            "(keeps Peak Nits strictly locked without over-brightening highlights):\n"
+            "Reference RenoDX gamma correction applied strictly to the 3D scene (UI/HUD/PDA\n"
+            "stay cleanly locked to PC Gamma 2.2) with automatic peak pre-compensation:\n"
             "- sRGB (None): Slightly lifted near-black shadows (piecewise sRGB curve).\n"
             "- Gamma 2.2 (PC Standard): RECOMMENDED. Matches true PC SDR monitor rendering.\n"
             "- Gamma 2.4 (BT.1886): Deeper, cinematic shadow density for pitch-black rooms.",
@@ -279,7 +401,7 @@ renodx::utils::settings::Settings settings = {
     },
 
     // =========================================================================
-    // SECTION 3: HDR COLOR SCIENCE & OLED TUNING
+    // SECTION 3: HDR COLOR SCIENCE & OLED TUNING (ADVANCED)
     // =========================================================================
     new renodx::utils::settings::Setting{
         .key = "ToneMapHueProcessor",
@@ -296,6 +418,7 @@ renodx::utils::settings::Settings settings = {
             "- Darktable UCS: Highest perceptual hue fidelity (slightly heavier on GPU).",
         .labels = {"OKLab", "ICtCp (PQ HDR)", "Darktable UCS"},
         .is_enabled = IsHdrActive,
+        .is_visible = IsAdvancedMode,
     },
     new renodx::utils::settings::Setting{
         .key = "ToneMapHueCorrection",
@@ -310,6 +433,7 @@ renodx::utils::settings::Settings settings = {
         .max = 100.f,
         .is_enabled = IsHdrActive,
         .parse = [](float v) { return v * 0.01f; },
+        .is_visible = IsAdvancedMode,
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeHighlightSaturation",
@@ -324,6 +448,7 @@ renodx::utils::settings::Settings settings = {
         .max = 100.f,
         .is_enabled = IsHdrActive,
         .parse = [](float v) { return v * 0.02f; },
+        .is_visible = IsAdvancedMode,
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeBlowout",
@@ -338,6 +463,7 @@ renodx::utils::settings::Settings settings = {
         .max = 100.f,
         .is_enabled = IsHdrActive,
         .parse = [](float v) { return v * 0.01f; },
+        .is_visible = IsAdvancedMode,
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeFlare",
@@ -352,6 +478,7 @@ renodx::utils::settings::Settings settings = {
         .max = 100.f,
         .is_enabled = IsHdrActive,
         .parse = [](float v) { return v * 0.01f; },
+        .is_visible = IsAdvancedMode,
     },
     new renodx::utils::settings::Setting{
         .key = "ShadowFloorProtect",
@@ -366,6 +493,7 @@ renodx::utils::settings::Settings settings = {
         .max = 100.f,
         .is_enabled = IsHdrActive,
         .parse = [](float v) { return v * 0.01f; },
+        .is_visible = IsAdvancedMode,
     },
     new renodx::utils::settings::Setting{
         .key = "BlackFloorTrim",
@@ -381,6 +509,7 @@ renodx::utils::settings::Settings settings = {
         .max = 5.f,
         .is_enabled = IsHdrActive,
         .parse = [](float v) { return v * 0.001f; },
+        .is_visible = IsAdvancedMode,
     },
     new renodx::utils::settings::Setting{
         .key = "GamutCompression",
@@ -396,10 +525,26 @@ renodx::utils::settings::Settings settings = {
             "  constant luminance while unlocking full OLED DCI-P3/BT.2020 color volume.",
         .labels = {"Hard Clamp BT.2020", "Perceptual BT.2020 (Recommended)"},
         .is_enabled = IsHdrActive,
+        .is_visible = IsAdvancedMode,
+    },
+    new renodx::utils::settings::Setting{
+        .key = "OutputDither",
+        .binding = &shader_injection.output_dither,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "10-Bit Output Dithering (TPDF)",
+        .section = "HDR Color Science & OLED",
+        .tooltip =
+            "Applies subtle perceptual PQ triangular dithering in the final swapchain pass\n"
+            "to eliminate faint 10-bit gradient banding in foggy/overcast skies.\n"
+            "Strictly preserves pure 0.0 OLED black pixels.",
+        .labels = {"Off", "On (Recommended)"},
+        .is_enabled = IsHdrActive,
+        .is_visible = IsAdvancedMode,
     },
 
     // =========================================================================
-    // SECTION 4: X-RAY DXR EFFECTS & PERCEPTUAL FILM GRAIN
+    // SECTION 4: X-RAY DXR EFFECTS & PERCEPTUAL FILM GRAIN (ADVANCED)
     // =========================================================================
     new renodx::utils::settings::Setting{
         .key = "CustomBloom",
@@ -415,6 +560,51 @@ renodx::utils::settings::Settings settings = {
         .max = 200.f,
         .is_enabled = IsHdrActive,
         .parse = [](float v) { return v * 0.01f; },
+        .is_visible = IsAdvancedMode,
+    },
+    new renodx::utils::settings::Setting{
+        .key = "NvgPeakMult",
+        .binding = &shader_injection.nvg_peak_mult,
+        .default_value = 115.f,
+        .label = "NVG Peak Ceiling (% of Paper White)",
+        .section = "Effects & Film Grain",
+        .tooltip =
+            "Controls Night Vision Goggles (NVG) maximum brightness relative to Paper White\n"
+            "(default 115% = ~233 nits at 203 PW). Keeps NVG comfortable in a dark room\n"
+            "without blasting full 1500-nit green/white phosphor into your eyes.",
+        .min = 50.f,
+        .max = 250.f,
+        .is_enabled = IsHdrActive,
+        .parse = [](float v) { return v * 0.01f; },
+        .is_visible = IsAdvancedMode,
+    },
+    new renodx::utils::settings::Setting{
+        .key = "CustomVignette",
+        .binding = &shader_injection.custom_vignette,
+        .default_value = 100.f,
+        .label = "Vignette Intensity (%)",
+        .section = "Effects & Film Grain",
+        .tooltip =
+            "Scales X-Ray DXR's built-in screen-edge vignette (100 = original, 0 = disabled).",
+        .min = 0.f,
+        .max = 200.f,
+        .is_enabled = IsHdrActive,
+        .parse = [](float v) { return v * 0.01f; },
+        .is_visible = IsAdvancedMode,
+    },
+    new renodx::utils::settings::Setting{
+        .key = "CustomChromaticAberration",
+        .binding = &shader_injection.custom_ca,
+        .default_value = 100.f,
+        .label = "Chromatic Aberration (%)",
+        .section = "Effects & Film Grain",
+        .tooltip =
+            "Scales X-Ray DXR's built-in lens chromatic aberration (100 = original, 0 = disabled).",
+        .min = 0.f,
+        .max = 200.f,
+        .is_enabled = IsHdrActive,
+        .parse = [](float v) { return v * 0.01f; },
+        .is_visible = IsAdvancedMode,
     },
     new renodx::utils::settings::Setting{
         .key = "CustomFilmGrainType",
@@ -430,6 +620,7 @@ renodx::utils::settings::Settings settings = {
             "  clean and transparent on bright HDR highlights).",
         .labels = {"Original X-Ray DXR", "RenoDX Perceptual (Kodak/Bartleson)"},
         .is_enabled = IsHdrActive,
+        .is_visible = IsAdvancedMode,
     },
     new renodx::utils::settings::Setting{
         .key = "CustomFilmGrainStrength",
@@ -443,11 +634,11 @@ renodx::utils::settings::Settings settings = {
         .max = 100.f,
         .is_enabled = []() { return IsHdrActive() && shader_injection.custom_film_grain_type >= 0.5f; },
         .parse = [](float v) { return v * 0.01f; },
-        .is_visible = []() { return shader_injection.custom_film_grain_type >= 0.5f; },
+        .is_visible = []() { return IsAdvancedMode() && shader_injection.custom_film_grain_type >= 0.5f; },
     },
 
     // =========================================================================
-    // SECTION 5: HDR DIAGNOSTICS & VERIFICATION
+    // SECTION 5: HDR DIAGNOSTICS & VERIFICATION (ADVANCED)
     // =========================================================================
     new renodx::utils::settings::Setting{
         .key = "DebugMode",
@@ -470,6 +661,7 @@ renodx::utils::settings::Settings settings = {
             "WCG Gamut Visualizer (>Rec.709)",
         },
         .is_enabled = IsHdrActive,
+        .is_visible = IsAdvancedMode,
     },
     new renodx::utils::settings::Setting{
         .key = "SplitPosition",
@@ -482,11 +674,11 @@ renodx::utils::settings::Settings settings = {
         .max = 95.f,
         .is_enabled = []() { return IsHdrActive() && shader_injection.debug_mode > 0.5f && shader_injection.debug_mode < 1.5f; },
         .parse = [](float v) { return v * 0.01f; },
-        .is_visible = []() { return shader_injection.debug_mode > 0.5f && shader_injection.debug_mode < 1.5f; },
+        .is_visible = []() { return IsAdvancedMode() && shader_injection.debug_mode > 0.5f && shader_injection.debug_mode < 1.5f; },
     },
 
     // =========================================================================
-    // SECTION 6: CALIBRATED PRESETS (PRESERVES USER PEAK NITS)
+    // SECTION 6: CALIBRATED PRESETS (ALWAYS VISIBLE, PRESERVES USER PEAK NITS)
     // =========================================================================
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
@@ -546,8 +738,8 @@ renodx::utils::settings::Settings settings = {
         .section = "Calibrated Presets",
         .tooltip =
             "Tuned for pitch-black room viewing with the bleak 2007 SoC atmosphere:\n"
-            "Native ACES 1.3, Gamma 2.4 (BT.1886), 170-nit Paper White, 150-nit UI,\n"
-            "slightly desaturated midtones (48), and piercing flashlights/lightning to peak.",
+            "Native ACES 1.3, 3D Gamma 2.4 (BT.1886, UI stays Gamma 2.2), 170-nit Paper White,\n"
+            "150-nit UI, slightly desaturated midtones (48), and piercing flashlights/lightning.",
         .on_change = []() {
           ApplyPreset(4.f, 170.f, 150.f, 2.f, 1.f, 85.f, 85.f,
                       1.02f, 58.f, 47.f, 52.f, 48.f, 55.f, 18.f, 14.f, 20.f, 0.f, 0.f, 25.f, 0.f, 1.f);
@@ -585,7 +777,7 @@ renodx::utils::settings::Settings settings = {
 
 extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX - S.T.A.L.K.E.R. X-Ray DXR";
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION =
-    "Reference 16-bit scRGB HDR Mod for S.T.A.L.K.E.R. OGSR + X-Ray DXR Path Tracing";
+    "Reference 16-bit scRGB HDR Mod for S.T.A.L.K.E.R. OGSR + X-Ray DXR Path Tracing (v1.0 RC1)";
 
 BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   switch (fdw_reason) {
@@ -594,7 +786,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
       // Upgrade only the DX11 swapchain without touching xrDXR.dll's D3D12 device.
       // use_resource_cloning with empty swap_chain_upgrade_targets clones ONLY the backbuffer
-      // so swapchain_final runs on Present (Extended Gamma -> linear BT.2020/scRGB).
+      // so swapchain_final runs on Present (Extended Gamma 2.2 -> linear BT.2020/scRGB).
       renodx::mods::swapchain::ignored_device_apis = {reshade::api::device_api::d3d12};
       renodx::mods::swapchain::use_resource_cloning = true;
       renodx::mods::swapchain::swap_chain_proxy_vertex_shader = __swap_chain_proxy_vertex_shader;
@@ -607,8 +799,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::mods::shader::allow_multiple_push_constants = true;
       renodx::mods::shader::expected_constant_buffer_index = 13;
       renodx::mods::shader::expected_constant_buffer_space = 0;
+
+      reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchainInfo);
       break;
     case DLL_PROCESS_DETACH:
+      reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchainInfo);
       reshade::unregister_addon(h_module);
       break;
   }

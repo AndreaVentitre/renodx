@@ -1,0 +1,38 @@
+{
+  "$schema": "https://cdn.jsdelivr.net/gh/clshortfuse/renodx/renodx-metadata-schema.json",
+  "id": "stalker_dxr",
+  "title": "S.T.A.L.K.E.R.: Shadow of Chernobyl (OGSR + X-Ray DXR Path Tracing)",
+  "category": "game",
+  "compatibility": "working",
+  "variant": "X-Ray DXR Path Tracing",
+  "maintainers": [
+    "AndreaV23"
+  ],
+  "support": "bespoke",
+  "mod_name": "RenoDX for S.T.A.L.K.E.R. OGSR + X-Ray DXR",
+  "summary": "Native 16-bit scRGB HDR and BT.2020 Wide Color Gamut mod tapping directly into X-Ray DXR's unclamped linear Path Tracing radiance.",
+  "tags": [
+    "HDR",
+    "Path Tracing",
+    "WCG",
+    "scRGB"
+  ],
+  "status": "beta",
+  "version": "1.0.0-rc.1",
+  "notes": [
+    "Requires S.T.A.L.K.E.R.: Shadow of Chernobyl running OGSR Engine x64 with the X-Ray DXR Path Tracing mod (xrDXR.dll, tonemap shader CRC32 0x276C52D2).",
+    "Does not support vanilla 2007 DX9 S.T.A.L.K.E.R. or OGSR without X-Ray DXR.",
+    "Install ReShade with Full Add-on Support as dxgi.dll (DirectX 10/11/12) in bin_x64 and enable Windows HDR before launching.",
+    "Leave X-Ray DXR's F6 menu Auto-Exposure and Tonemapper active; Vanilla+ respects all 5 in-game tone curves (ACES, AgX, Khronos, Hable, GT)."
+  ],
+  "deploy": {
+    "steam_appid": 4500,
+    "game_exe": "xrEngine.exe",
+    "process_name": "xrEngine.exe",
+    "reshade_preferred_name": "dxgi.dll",
+    "api": "d3d11",
+    "architecture": [
+      "x64"
+    ]
+  }
+}

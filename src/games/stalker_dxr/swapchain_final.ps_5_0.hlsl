@@ -3,14 +3,6 @@
 Texture2D    t0 : register(t0);
 SamplerState s0 : register(s0);
 
-float3 DecodeBackbufferSafe(float3 encoded, float gammaMode) {
-  if (gammaMode < 0.5f) {
-    return renodx::color::srgb::DecodeSafe(encoded);
-  }
-  float g = (gammaMode > 1.5f) ? 2.4f : 2.2f;
-  return renodx::color::gamma::DecodeSafe(encoded, g);
-}
-
 float3 CompressOrClampBT2020(float3 bt709Linear, bool usePerceptualCompress) {
   float3 bt2020 = renodx::color::bt2020::from::BT709(bt709Linear);
   if (usePerceptualCompress) {
@@ -29,6 +21,24 @@ float3 CompressOrClampBT2020(float3 bt709Linear, bool usePerceptualCompress) {
     bt2020 = max(bt2020, 0.0f);
   }
   return renodx::color::bt709::from::BT2020(bt2020);
+}
+
+float3 ApplyPerceptualDither10Bit(float3 bt709Nits, float2 pixelPos) {
+  float y = renodx::color::y::from::BT709(bt709Nits);
+  if (y <= 1e-4f) return bt709Nits;  // Strictly preserve pure 0.0 OLED black
+
+  // Spatial Interleaved Gradient Noise -> zero-mean triangular PDF in [-1, +1]
+  float n1 = frac(52.9829189f * frac(dot(pixelPos, float2(0.06711056f, 0.00583715f))));
+  float n2 = frac(52.9829189f * frac(dot(pixelPos + float2(5.588238f, 11.176476f), float2(0.06711056f, 0.00583715f))));
+  float tpdf = n1 - n2;
+
+  float3 bt2020 = max(renodx::color::bt2020::from::BT709(bt709Nits), 0.0f);
+  float3 pq = renodx::color::pq::EncodeSafe(bt2020, 1.0f);
+  // Subtle 0.75 LSB 10-bit PQ dither, smoothly faded in above near-black
+  float mask = saturate(y * 25.0f);
+  pq = saturate(pq + (tpdf * (0.75f / 1023.0f) * mask));
+  float3 dithered2020 = renodx::color::pq::DecodeSafe(pq, 1.0f);
+  return renodx::color::bt709::from::BT2020(dithered2020);
 }
 
 float3 RenderLuminanceHeatmap(float3 nits, float paperWhite, float peakNits) {
@@ -91,15 +101,16 @@ float4 main(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
   float uiNits = max(RENODX_GRAPHICS_WHITE_NITS, 40.0f);
   float paperWhite = max(RENODX_DIFFUSE_WHITE_NITS, 40.0f);
   float peakNits = max(RENODX_PEAK_WHITE_NITS, max(paperWhite, uiNits));
-  float gammaMode = RENODX_GAMMA_CORRECTION;
   float debugMode = STALKER_DEBUG_MODE;
   bool isHdrMode = (RENODX_TONE_MAP_TYPE >= 0.5f);
   bool isSplitMode = (isHdrMode && debugMode > 0.5f && debugMode < 1.5f);
   bool isSplitLeft = (isSplitMode && uv.x < STALKER_SPLIT_POSITION);
 
-  // Off (Vanilla SDR) or Split-Screen Left Reference (SDR @ 203 nits)
+  // Backbuffer transport is strictly fixed Extended Gamma 2.2 (SignPow):
+  //  - 2D UI / HUD / PDA / Menus ALWAYS render with exact PC Gamma 2.2 fidelity
+  //  - 3D scene applies its chosen sRGB / 2.2 / 2.4 EOTF inside 0x276C52D2 before encoding
   if (!isHdrMode || isSplitLeft) {
-    float3 linSdr = DecodeBackbufferSafe(encoded, isSplitLeft ? gammaMode : 1.0f);
+    float3 linSdr = renodx::color::gamma::DecodeSafe(encoded, 2.2f);
     float3 nitsSdr = max(linSdr, 0.0f) * uiNits;
     float sdrCap = isSplitLeft ? 203.0f : max(paperWhite, uiNits);
     nitsSdr = min(nitsSdr, sdrCap.xxx);
@@ -116,8 +127,8 @@ float4 main(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     encoded = (encoded < 0.0f) ? encoded : pos;
   }
 
-  // Decode Extended Gamma (SignPow preserves negative BT.709 WCG channels!)
-  float3 lin = DecodeBackbufferSafe(encoded, gammaMode);
+  // Decode Extended Gamma 2.2 (SignPow preserves negative BT.709 WCG channels!)
+  float3 lin = renodx::color::gamma::DecodeSafe(encoded, 2.2f);
   float3 nits = lin * uiNits;
 
   // Perceptual BT.2020 Gamut Compression (or Hard Clamp if disabled)
@@ -132,12 +143,17 @@ float4 main(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     nits *= (yNew / y);
   }
 
-  // Diagnostic overlays
+  // Diagnostic overlays (before output dithering so diagnostics remain exact)
   if (debugMode > 1.5f && debugMode < 2.5f) {
     return float4(RenderLuminanceHeatmap(nits, paperWhite, peakNits), 1.0f);
   }
   if (debugMode >= 2.5f) {
     return float4(RenderWcgVisualizer(nits, paperWhite), 1.0f);
+  }
+
+  // Optional 10-bit perceptual PQ triangular dithering (eliminates foggy sky banding)
+  if (STALKER_OUTPUT_DITHER >= 0.5f) {
+    nits = ApplyPerceptualDither10Bit(nits, vpos.xy);
   }
 
   if (isSplitMode && abs(uv.x - STALKER_SPLIT_POSITION) < 0.00075f) {

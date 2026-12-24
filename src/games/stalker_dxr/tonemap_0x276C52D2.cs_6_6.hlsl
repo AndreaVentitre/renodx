@@ -20,9 +20,6 @@
 //  - Optional RenoDX Perceptual Film Grain (Bartleson/Kodak, zero noise in OLED black)
 // ============================================================================
 
-#ifndef ZONE_HDR_NVG_MAX_MULT
-  #define ZONE_HDR_NVG_MAX_MULT 1.15f
-#endif
 
 struct GPULight {
   float4 posRange;
@@ -140,12 +137,10 @@ float3 ApplyGammaTo3D(float3 color, float gammaMode) {
   return renodx::color::correct::GammaSafe(color, false, g);
 }
 
-float3 EncodeBackbufferSafe(float3 linearRelUI, float gammaMode) {
-  if (gammaMode < 0.5f) {
-    return renodx::color::srgb::EncodeSafe(linearRelUI);
-  }
-  float g = (gammaMode > 1.5f) ? 2.4f : 2.2f;
-  return renodx::color::gamma::EncodeSafe(linearRelUI, g);
+// Backbuffer transport is strictly fixed Extended Gamma 2.2 (SignPow):
+// Decouples 3D scene EOTF (sRGB / 2.2 / 2.4) from native DX11 2D UI / HUD / PDA!
+float3 EncodeBackbufferSafe(float3 linearRelUI) {
+  return renodx::color::gamma::EncodeSafe(linearRelUI, 2.2f);
 }
 
 float3 ConvertBT709ToBT2020Safe(float3 bt709Linear, bool usePerceptualCompress) {
@@ -659,8 +654,14 @@ float3 ComputePixelPQ(int2 px, uint dispW, uint dispH, float autoExp) {
     }
   }
 
-  // 2) Chromatic Aberration setup
-  float caAmt = max(0.0f, postFxParams1.w);
+  // Determine active HDR path for this pixel (Split-Screen A/B Left runs 1:1 Vanilla SDR)
+  bool isSplitLeftPx = (RENODX_TONE_MAP_TYPE >= 0.5f &&
+                        STALKER_DEBUG_MODE > 0.5f && STALKER_DEBUG_MODE < 1.5f &&
+                        uv.x < STALKER_SPLIT_POSITION);
+  bool useHdrPath = (RENODX_TONE_MAP_TYPE >= 0.5f) && !isSplitLeftPx;
+
+  // 2) Chromatic Aberration setup (with RenoDX intensity override)
+  float caAmt = max(0.0f, postFxParams1.w) * (useHdrPath ? max(STALKER_CUSTOM_CA, 0.0f) : 1.0f);
   bool hasCA = (caAmt > 1e-4f);
   float2 centered = uv - 0.5f;
   float2 caOff = hasCA ? (centered * (caAmt * 0.012f * dot(centered, centered))) : 0.0f;
@@ -839,14 +840,7 @@ float3 ComputePixelPQ(int2 px, uint dispW, uint dispH, float autoExp) {
   // 5) 5-Mip HDR Bloom (ResourceDescriptorHeap[25])
 
   // 5) 5-Mip HDR Bloom (ResourceDescriptorHeap[25]) with RenoDX HDR Bloom scaling
-  float bloomInt = max(0.0f, postFxParams0.x);
-  bool isSplitLeftPx = (RENODX_TONE_MAP_TYPE >= 0.5f &&
-                        STALKER_DEBUG_MODE > 0.5f && STALKER_DEBUG_MODE < 1.5f &&
-                        uv.x < STALKER_SPLIT_POSITION);
-  bool useHdrPath = (RENODX_TONE_MAP_TYPE >= 0.5f) && !isSplitLeftPx;
-  if (useHdrPath) {
-    bloomInt *= max(STALKER_CUSTOM_BLOOM, 0.0f);
-  }
+  float bloomInt = max(0.0f, postFxParams0.x) * (useHdrPath ? max(STALKER_CUSTOM_BLOOM, 0.0f) : 1.0f);
   if (bloomInt > 1e-5f) {
     float3 bloom = texBloom.SampleLevel(g_SampClamp, uv, 0).rgb;
     if (!IsBadColor(bloom)) {
@@ -1089,7 +1083,7 @@ float3 ComputePixelPQ(int2 px, uint dispW, uint dispH, float autoExp) {
     }
 
     // Vignette (HDR & WCG-safe linear multiply)
-    float vig = saturate(postFxParams1.z);
+    float vig = saturate(postFxParams1.z * (useHdrPath ? max(STALKER_CUSTOM_VIGNETTE, 0.0f) : 1.0f));
     if (vig > 1e-4f) {
       float2 vd = float2(centered.x * 1.12f, centered.y);
       float v = saturate(1.0f - dot(vd, vd) * 0.85f);
@@ -1159,7 +1153,8 @@ float3 ComputePixelPQ(int2 px, uint dispW, uint dispH, float autoExp) {
       nvgSdr = saturate((tCol + (n1 - 0.5f) * noiseNvg * 0.08f) * tubeVig) * tubeMask;
     }
     // Convert NVG to linear display-referred HDR (comfortable ceiling, 1.0x in Vanilla SDR)
-    outLinRelPW = renodx::color::gamma::DecodeSafe(nvgSdr, 2.2f) * (useHdrPath ? ZONE_HDR_NVG_MAX_MULT : 1.0f);
+    float nvgMult = max(STALKER_NVG_PEAK_MULT, 0.25f);
+    outLinRelPW = renodx::color::gamma::DecodeSafe(nvgSdr, 2.2f) * (useHdrPath ? nvgMult : 1.0f);
   }
 
   // 8) OGSR Game Post-FX (radiation static, damage/bleeding, blackout fade - HDR & WCG-safe!)
@@ -1312,8 +1307,7 @@ void main(
   // while native DX11 2D HUD/PDA/Menus stay at comfortable graphics_white_nits!
   float uiNits = max(RENODX_GRAPHICS_WHITE_NITS, 40.0f);
   float3 outRelUI = outNitsBT709 / uiNits;
-  float encodeGammaMode = (useHdrMain || isSplitLeftMain) ? RENODX_GAMMA_CORRECTION : 1.0f;
-  float3 finalOut = EncodeBackbufferSafe(outRelUI, encodeGammaMode);
+  float3 finalOut = EncodeBackbufferSafe(outRelUI);
 
   g_Output[dtid.xy] = float4(finalOut, 1.0f);
 }

@@ -1,8 +1,8 @@
 #ifndef SRC_STALKER_DXR_SHARED_H_
 #define SRC_STALKER_DXR_SHARED_H_
 
-// Must be 32-bit aligned (24 floats = 96 bytes, 6 float4 registers).
-// Keeps D3D12 root signature well within the 64-DWORD hardware limit (31 + 24 = 55).
+// Must be 32-bit aligned (28 floats = 112 bytes, 7 float4 registers).
+// Keeps D3D12 root signature safely within the 64-DWORD hardware limit (31 + 28 = 59).
 struct ShaderInjectData {
   // Block 0: Core Output & Display Calibration
   float tone_map_type;           // 0 = Off (Vanilla SDR), 1 = Vanilla+, 2 = RenoDRT, 3 = PsychoV30, 4 = ACES 1.3
@@ -10,11 +10,11 @@ struct ShaderInjectData {
   float diffuse_white_nits;      // 3D scene diffuse paper white in nits (default 203 nits)
   float graphics_white_nits;     // Independent 2D UI / HUD / PDA white level in nits (default 180 nits)
 
-  // Block 1: EOTF / Gamma, Hue Processor & Bloom
-  float gamma_correction;        // 0 = sRGB (None), 1 = Gamma 2.2 (PC Standard), 2 = Gamma 2.4 (BT.1886)
+  // Block 1: 3D EOTF / Gamma, Hue Processor & Bloom
+  float gamma_correction;        // 0 = sRGB (None), 1 = Gamma 2.2 (PC Standard), 2 = Gamma 2.4 (BT.1886) [3D only]
   float tone_map_hue_processor;  // 0 = OKLab, 1 = ICtCp (Native PQ HDR), 2 = Darktable UCS
   float tone_map_hue_correction; // Hue restoration strength 0..1 (default 0.80)
-  float custom_bloom;            // X-Ray DXR 5-mip HDR Bloom scale (default 1.00)
+  float custom_bloom;            // X-Ray DXR 5-mip HDR Bloom multiplier (default 1.00)
 
   // Block 2: RenoDX Linear Color Grading
   float tone_map_exposure;       // Linear scene exposure multiplier (default 1.00)
@@ -39,6 +39,12 @@ struct ShaderInjectData {
   float gamut_compression;       // 0 = Hard Clamp BT.2020, 1 = Perceptual BT.2020 Gamut Compression
   float debug_mode;              // 0 = Off, 1 = Split-Screen A/B (SDR|HDR), 2 = Luminance Heatmap, 3 = WCG Visualizer
   float split_position;          // Split-Screen divider position (0..1, default 0.50)
+
+  // Block 6: S.T.A.L.K.E.R. Post-FX & Output Dithering
+  float nvg_peak_mult;           // Night Vision (NVG) peak multiplier relative to Paper White (default 1.15)
+  float custom_vignette;         // X-Ray DXR vignette multiplier (0..2, default 1.00)
+  float custom_ca;               // X-Ray DXR chromatic aberration multiplier (0..2, default 1.00)
+  float output_dither;           // 0 = Off, 1 = 10-bit Perceptual PQ Triangular Dithering
 };
 
 #ifndef __cplusplus
@@ -75,6 +81,11 @@ cbuffer cb_renodx : register(b13) {
 #define STALKER_GAMUT_COMPRESSION       shader_injection.gamut_compression
 #define STALKER_DEBUG_MODE              shader_injection.debug_mode
 #define STALKER_SPLIT_POSITION          shader_injection.split_position
+
+#define STALKER_NVG_PEAK_MULT           shader_injection.nvg_peak_mult
+#define STALKER_CUSTOM_VIGNETTE         shader_injection.custom_vignette
+#define STALKER_CUSTOM_CA               shader_injection.custom_ca
+#define STALKER_OUTPUT_DITHER           shader_injection.output_dither
 
 #include "../../shaders/renodx.hlsl"
 #endif
