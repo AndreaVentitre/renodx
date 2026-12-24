@@ -309,10 +309,10 @@ float3 TonemapHDR_VanillaPlus(
   // 1) Exact Vanilla SDR tone curve on shadows & midtones
   float3 sdrVanilla = EvaluateVanillaSDR(c, tmMode, wp);
 
-  // 2) Neutral HDR vs Neutral SDR luminance delta (C-infinity Neutwo curve)
-  float3 sdrNeutral = renodx::tonemap::neutwo::BT709(c, 1.0f, 100.0f);
-  float3 hdrLum     = renodx::tonemap::neutwo::BT709(c, compPeakRatio, 100.0f);
-  float3 hdrPerCh   = renodx::tonemap::neutwo::PerChannel(c, compPeakRatio.xxx, float3(100.0f, 100.0f, 100.0f));
+  // 2) Neutral HDR vs Neutral SDR luminance delta (infinite-headroom C-infinity Neutwo curve)
+  float3 sdrNeutral = renodx::tonemap::neutwo::BT709(c, 1.0f);
+  float3 hdrLum     = renodx::tonemap::neutwo::BT709(c, compPeakRatio);
+  float3 hdrPerCh   = renodx::tonemap::neutwo::PerChannel(c, compPeakRatio.xxx);
 
   float yHdrLum = renodx::color::y::from::BT709(hdrLum);
   float peakNorm = saturate((yHdrLum - 0.80f) / max(compPeakRatio - 0.80f, 0.25f));
@@ -339,10 +339,11 @@ float3 TonemapHDR_VanillaPlus(
   float3 hdrColorAtUpY = hdrTarget * renodx::math::DivideSafe(renodx::color::y::from::BT709(upgraded), yHdr, 1.0f);
   upgraded = lerp(upgraded, hdrColorAtUpY, hiBlend * 0.45f);
 
-  // Smooth C-infinity ceiling at compPeakRatio (zero hard clipping)
+  // Smooth C1-continuous ceiling at compPeakRatio (zero step discontinuity or hard clipping)
   float yUp = renodx::color::y::from::BT709(upgraded);
-  if (yUp > compPeakRatio * 0.90f) {
-    float yCap = renodx::tonemap::Neutwo(yUp, compPeakRatio, compPeakRatio * 12.0f);
+  float rollStart = compPeakRatio * 0.95f;
+  if (yUp > rollStart) {
+    float yCap = renodx::tonemap::ExponentialRollOff(yUp, rollStart, compPeakRatio);
     upgraded *= renodx::math::DivideSafe(yCap, yUp, 1.0f);
   }
 

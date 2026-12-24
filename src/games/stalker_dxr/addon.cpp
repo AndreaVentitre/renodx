@@ -490,9 +490,8 @@ renodx::utils::settings::Settings settings = {
     // =========================================================================
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
-        .label = "Preset: Faithful Extended SDR (Reference HDR)",
+        .label = "Faithful Extended SDR (Reference HDR)",
         .section = "Calibrated Presets",
-        .group = "presets",
         .tooltip =
             "RECOMMENDED: Faithfully reproduces original SDR midtones and colors\n"
             "(Vanilla+, Contrast 50, Saturation 50, Gamma 2.2) while extending deep OLED\n"
@@ -504,9 +503,8 @@ renodx::utils::settings::Settings settings = {
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
-        .label = "Preset: PsychoV30 Photographic Realism (LMS)",
+        .label = "PsychoV30 Photographic Realism (LMS)",
         .section = "Calibrated Presets",
-        .group = "presets",
         .tooltip =
             "Maximum natural realism and color accuracy: uses the physiological PsychoV30\n"
             "cone-response model (Stockman-Sharpe LMS) with exact BT.2020 volume mapping,\n"
@@ -518,9 +516,8 @@ renodx::utils::settings::Settings settings = {
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
-        .label = "Preset: RenoDRT Reference (Daniele Evo)",
+        .label = "RenoDRT Reference (Daniele Evo)",
         .section = "Calibrated Presets",
-        .group = "presets",
         .tooltip =
             "Signature RenoDX reference look: official RenoDRT (Daniele Evo) engine with\n"
             "anchored 18% mid-gray, ICtCp PQ hue protection, Flare 18 for sculpted OLED\n"
@@ -532,9 +529,8 @@ renodx::utils::settings::Settings settings = {
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
-        .label = "Preset: High-Impact Zone HDR",
+        .label = "High-Impact Zone HDR",
         .section = "Calibrated Presets",
-        .group = "presets",
         .tooltip =
             "Maximum dynamic punch on high-brightness OLEDs: 185-nit Paper White for huge\n"
             "highlight headroom, 165-nit UI, boosted Highlights (64), vivid campfires and\n"
@@ -546,9 +542,8 @@ renodx::utils::settings::Settings settings = {
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
-        .label = "Preset: Gritty SoC / Dark Room Cinema (ACES 1.3)",
+        .label = "Gritty SoC / Dark Room Cinema (ACES 1.3)",
         .section = "Calibrated Presets",
-        .group = "presets",
         .tooltip =
             "Tuned for pitch-black room viewing with the bleak 2007 SoC atmosphere:\n"
             "Native ACES 1.3, Gamma 2.4 (BT.1886), 170-nit Paper White, 150-nit UI,\n"
@@ -560,9 +555,8 @@ renodx::utils::settings::Settings settings = {
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
-        .label = "Preset: Underground & Night (OLED Readability)",
+        .label = "Underground & Night (OLED Readability)",
         .section = "Calibrated Presets",
-        .group = "presets",
         .tooltip =
             "Ideal for dark labs (X-18, X-16, Agroprom), nights without NVG, or bright rooms:\n"
             "gently lifts near-black detail (Shadows 54, Near-Black 35, 220-nit Paper White,\n"
@@ -574,9 +568,8 @@ renodx::utils::settings::Settings settings = {
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
-        .label = "Preset: Neutral Purist (1:1 Zero Grading)",
+        .label = "Neutral Purist (1:1 Zero Grading)",
         .section = "Calibrated Presets",
-        .group = "presets",
         .tooltip =
             "100% neutral baseline with zero color grading adjustments (all sliders at 50/1.00,\n"
             "Flare 0, Near-Black 0, Gamma 2.2, 203-nit UI). Ideal for inspecting raw Path Tracing\n"
