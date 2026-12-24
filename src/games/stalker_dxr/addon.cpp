@@ -152,12 +152,21 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     case DLL_PROCESS_ATTACH:
       if (!reshade::register_addon(h_module)) return FALSE;
 
-      // Promuove solo lo swapchain DX11 a RGBA16F + scRGB senza clonare
-      // le texture condivise D3D11<->D3D12 di xrDXR.dll.
+      // Opera sullo swapchain DX11 senza toccare il device D3D12 di xrDXR.dll.
+      // use_resource_cloning senza swap_chain_upgrade_targets clona SOLO il backbuffer
+      // per eseguire swapchain_final su Present (decodifica Gamma 2.2 -> scRGB lineare).
+      renodx::mods::swapchain::ignored_device_apis = {reshade::api::device_api::d3d12};
+      renodx::mods::swapchain::use_resource_cloning = true;
+      renodx::mods::swapchain::swap_chain_proxy_vertex_shader = __swap_chain_proxy_vertex_shader;
       renodx::mods::swapchain::swap_chain_proxy_pixel_shader = __swapchain_final;
+      renodx::mods::swapchain::expected_constant_buffer_index = 13;
+      renodx::mods::swapchain::expected_constant_buffer_space = 0;
 
+      // Inietta b13 (space0) anche nelle Root Signature D3D12 che hanno gia' push constants.
       renodx::mods::shader::force_pipeline_cloning = true;
+      renodx::mods::shader::allow_multiple_push_constants = true;
       renodx::mods::shader::expected_constant_buffer_index = 13;
+      renodx::mods::shader::expected_constant_buffer_space = 0;
       break;
     case DLL_PROCESS_DETACH:
       reshade::unregister_addon(h_module);
@@ -165,7 +174,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   }
 
   renodx::utils::settings::Use(fdw_reason, &settings);
-  renodx::mods::swapchain::Use(fdw_reason);
+  renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
 
   return TRUE;
