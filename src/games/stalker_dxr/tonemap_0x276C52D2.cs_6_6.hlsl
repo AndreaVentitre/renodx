@@ -1,47 +1,27 @@
 #include "./shared.h"
 
-#define ZONE_HDR_PEAK_NITS          RENODX_PEAK_WHITE_NITS
-#define ZONE_HDR_PAPER_WHITE_NITS   RENODX_DIFFUSE_WHITE_NITS
-#define ZONE_HDR_HUE_CORRECTION     RENODX_TONE_MAP_HUE_CORRECTION
-#define ZONE_HDR_HIGHLIGHT_SAT      RENODX_TONE_MAP_HIGHLIGHT_SAT
-#define ZONE_HDR_BLOWOUT            RENODX_TONE_MAP_BLOWOUT
-#define ZONE_HDR_NEAR_BLACK_PROTECT STALKER_SHADOW_FLOOR_PROTECT
-
 // ============================================================================
-// S.T.A.L.K.E.R. OGSR + X-Ray DXR — Zone HDR Compute Shader (SM 6.6)
+// S.T.A.L.K.E.R. OGSR + X-Ray DXR - Reference RenoDX HDR Compute Shader (SM 6.6)
 // 100% Feature Parity with original tonemap_cs.cso (CRC32: 0x276C52D2)
-// Upgraded to true unclamped 16-bit float HDR + Perceptual PQ FidelityFX CAS
-// Output encoding: Extended Gamma 2.2 (1.0 = Paper White, >1.0 = HDR Highlights)
-//   -> Allows native OGSR DX11 2D UI/HUD & ImGui alpha blending on RGBA16F
-//   -> Decoded to Linear scRGB (nits / 80.0) by StalkerDXR_ZoneHDR_Output.fx
-//      (or swapchain_final.ps_5_0.hlsl in the compiled RenoDX C++ addon)
+//
+// Reference Upgrades:
+//  - 4 Official RenoDX HDR Engines + 1:1 Vanilla SDR (Off / Split-Screen A/B):
+//      1) Vanilla+ (Extended SDR: exact Vanilla shadows/midtones + Neutwo HDR peaks)
+//      2) RenoDRT (Daniele Evo / Neutwo / ITU-R BT.2408 Hermite Spline)
+//      3) PsychoV30 (Stockman-Sharpe LMS physiological cone-response model)
+//      4) ACES 1.3 Native (RGC + RRT + ODT calibrated to exact Peak Nits)
+//  - Full Wide Color Gamut (DCI-P3 / BT.2020) end-to-end:
+//      * FidelityFX CAS runs in BT.2020 ST.2084 PQ [0..1] (zero WCG clipping)
+//      * Perceptual BT.2020 Gamut Compression (no hard-clipping banding)
+//      * SignPow Extended Gamma transport into RGBA16F (preserves WCG + native UI blend)
+//  - True Gamma Correction (sRGB / Gamma 2.2 / BT.1886 2.4) with exact Peak Nits lock
+//  - Independent 3D Paper White vs 2D UI/HUD Brightness (anti-burn-in OLED)
+//  - Selectable Hue Processor (OKLab / ICtCp PQ / Darktable UCS) + Linear Flare
+//  - Optional RenoDX Perceptual Film Grain (Bartleson/Kodak, zero noise in OLED black)
 // ============================================================================
 
-// === CALIBRAZIONE DISPLAY & ATMOSFERA DELLA ZONA (Modifica + Ctrl+F11 in gioco) ===
-#ifndef ZONE_HDR_PEAK_NITS
-  #define ZONE_HDR_PEAK_NITS          1000.0f  // Picco reale OLED (es. 800-1000 nits HGiG / Filmmaker)
-#endif
-#ifndef ZONE_HDR_PAPER_WHITE_NITS
-  #define ZONE_HDR_PAPER_WHITE_NITS    203.0f  // Bianco diffuso di riferimento (180-203 nits per la Zona)
-#endif
-#ifndef ZONE_HDR_HUE_CORRECTION
-  #define ZONE_HDR_HUE_CORRECTION        0.75f // Protezione tinte OKLab (evita fuoco/tramonti giallastri)
-#endif
-#ifndef ZONE_HDR_HIGHLIGHT_SAT
-  #define ZONE_HDR_HIGHLIGHT_SAT         1.06f // Pienezza cromatica alte luci (falo', anomalie, lampioni)
-#endif
-#ifndef ZONE_HDR_BLOWOUT
-  #define ZONE_HDR_BLOWOUT               0.26f // Desaturazione progressiva verso il picco HDR
-#endif
-#ifndef ZONE_HDR_NEAR_BLACK_PROTECT
-  #define ZONE_HDR_NEAR_BLACK_PROTECT    0.20f // Micro-dettaglio bunker/sotterranei con nero puro 0.0
-#endif
 #ifndef ZONE_HDR_NVG_MAX_MULT
-  #define ZONE_HDR_NVG_MAX_MULT          1.15f // Limite confortevole per NVG (evita abbagliamento 1000 nits)
-#endif
-// Imposta a 1 solo se vuoi output scRGB lineare diretto SENZA StalkerDXR_ZoneHDR_Output.fx
-#ifndef ZONE_HDR_DIRECT_SCRGB
-  #define ZONE_HDR_DIRECT_SCRGB          0
+  #define ZONE_HDR_NVG_MAX_MULT 1.15f
 #endif
 
 struct GPULight {
@@ -138,172 +118,104 @@ float InterleavedGradientNoise(float2 px) {
   return frac(52.9829189f * frac(dot(px, float2(0.06711056f, 0.00583715f))));
 }
 
-// ----------------------------------------------------------------------------
-// Color Space & ST.2084 PQ Perceptual Encoding (for HDR-safe CAS & OKLab Hue)
-// ----------------------------------------------------------------------------
-static const float PQ_M1 = 0.1593017578125f;
-static const float PQ_M2 = 78.84375f;
-static const float PQ_C1 = 0.8359375f;
-static const float PQ_C2 = 18.8515625f;
-static const float PQ_C3 = 18.6875f;
-
-float3 SafePow3(float3 x, float e) {
-  float3 m = max(x, 0.0f);
-  float3 r;
-  r.x = (m.x <= 1e-7f) ? 0.0f : pow(m.x, e);
-  r.y = (m.y <= 1e-7f) ? 0.0f : pow(m.y, e);
-  r.z = (m.z <= 1e-7f) ? 0.0f : pow(m.z, e);
-  return r;
-}
-
-float3 LinearNitsToPQ(float3 nits) {
-  float3 y = saturate(max(nits, 0.0f) / 10000.0f);
-  float3 ym1 = SafePow3(y, PQ_M1);
-  return pow((PQ_C1 + PQ_C2 * ym1) / (1.0f + PQ_C3 * ym1), PQ_M2);
-}
-
-float3 PQToLinearNits(float3 pq) {
-  float3 p = saturate(pq);
-  float3 pm2 = SafePow3(p, 1.0f / PQ_M2);
-  float3 num = max(pm2 - PQ_C1, 0.0f);
-  float3 den = max(PQ_C2 - PQ_C3 * pm2, 1e-6f);
-  return SafePow3(num / den, 1.0f / PQ_M1) * 10000.0f;
-}
-
-// BT.709 Linear <-> OKLab (for hue-accurate HDR highlight roll-off on fire/anomalies)
-float3 BT709ToOKLab(float3 c) {
-  float l = 0.4122214708f * c.r + 0.5363325363f * c.g + 0.0514459929f * c.b;
-  float m = 0.2119034982f * c.r + 0.6806995451f * c.g + 0.1073969566f * c.b;
-  float s = 0.0883024619f * c.r + 0.2817188376f * c.g + 0.6299787005f * c.b;
-  float l_ = pow(max(l, 0.0f), 1.0f / 3.0f);
-  float m_ = pow(max(m, 0.0f), 1.0f / 3.0f);
-  float s_ = pow(max(s, 0.0f), 1.0f / 3.0f);
-  return float3(
-      0.2104542553f * l_ + 0.7936177850f * m_ - 0.0040720468f * s_,
-      1.9779984951f * l_ - 2.4285922050f * m_ + 0.4505937099f * s_,
-      0.0259040371f * l_ + 0.7827717662f * m_ - 0.8086757660f * s_);
-}
-
-float3 OKLabToBT709(float3 lab) {
-  float l_ = lab.x + 0.3963377774f * lab.y + 0.2158037573f * lab.z;
-  float m_ = lab.x - 0.1055613458f * lab.y - 0.0638541728f * lab.z;
-  float s_ = lab.x - 0.0894841775f * lab.y - 1.2914855480f * lab.z;
-  float l = l_ * l_ * l_;
-  float m = m_ * m_ * m_;
-  float s = s_ * s_ * s_;
-  return float3(
-       4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s,
-      -1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s,
-      -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s);
-}
-
-// Soft BT.2020 gamut boundary clamp in BT.709 scRGB container (prevents negative OLED subpixel clipping)
-float3 ClampToBT2020InBT709(float3 c709) {
-  // BT.709 -> BT.2020
-  static const float3x3 m709to2020 = float3x3(
-      0.6274039f, 0.3292830f, 0.0433131f,
-      0.0690973f, 0.9195404f, 0.0113623f,
-      0.0163914f, 0.0880133f, 0.8955953f);
-  static const float3x3 m2020to709 = float3x3(
-       1.6604910f, -0.5876411f, -0.0728499f,
-      -0.1245505f,  1.1328999f, -0.0083494f,
-      -0.0181508f, -0.1005789f,  1.1187297f);
-  float3 c2020 = max(mul(m709to2020, c709), 0.0f);
-  return mul(m2020to709, c2020);
-}
 
 // ----------------------------------------------------------------------------
-// Zone HDR Tonemappers (Linear Scene-Referred -> Linear Display-Referred, 1.0 = Paper White)
+// Reference Color Science, Gamma Transport & Wide Color Gamut Helpers
 // ----------------------------------------------------------------------------
+float ComputeCompensatedPeakRatio(float rawPeakRatio, float gammaMode) {
+  float r = max(rawPeakRatio, 1.0f);
+  if (gammaMode < 0.5f) {
+    return r;
+  }
+  float g = (gammaMode > 1.5f) ? 2.4f : 2.2f;
+  // Pre-compensate peak so ApplyGammaTo3D lands at EXACT peak_white_nits!
+  return renodx::color::correct::Gamma(r, true, g);
+}
+
+float3 ApplyGammaTo3D(float3 color, float gammaMode) {
+  if (gammaMode < 0.5f) {
+    return color;
+  }
+  float g = (gammaMode > 1.5f) ? 2.4f : 2.2f;
+  return renodx::color::correct::GammaSafe(color, false, g);
+}
+
+float3 EncodeBackbufferSafe(float3 linearRelUI, float gammaMode) {
+  if (gammaMode < 0.5f) {
+    return renodx::color::srgb::EncodeSafe(linearRelUI);
+  }
+  float g = (gammaMode > 1.5f) ? 2.4f : 2.2f;
+  return renodx::color::gamma::EncodeSafe(linearRelUI, g);
+}
+
+float3 ConvertBT709ToBT2020Safe(float3 bt709Linear, bool usePerceptualCompress) {
+  float3 bt2020 = renodx::color::bt2020::from::BT709(bt709Linear);
+  if (usePerceptualCompress) {
+    float y = renodx::color::y::from::BT2020(bt2020);
+    if (y > 1e-6f) {
+      static const float MID_GRAY_GAMMA = 2.491446f;
+      float3 enc = renodx::color::gamma::EncodeSafe(bt2020, MID_GRAY_GAMMA);
+      float encGray = renodx::color::gamma::Encode(y, MID_GRAY_GAMMA);
+      float3 comp = renodx::color::correct::GamutCompress(enc, encGray);
+      bt2020 = renodx::color::gamma::DecodeSafe(comp, MID_GRAY_GAMMA);
+    } else {
+      bt2020 = max(bt2020, 0.0f);
+    }
+  } else {
+    bt2020 = max(bt2020, 0.0f);
+  }
+  return max(bt2020, 0.0f);
+}
+
+float3 ApplyLinearFlare(float3 c, float flare) {
+  if (flare <= 1e-5f) return c;
+  float y = renodx::color::y::from::BT709(c);
+  if (y <= 1e-7f) return 0.0f;
+  // Removes path-tracing denoiser near-black haze while keeping midtones/highlights intact
+  float k = 0.035f * flare * flare;
+  float yNew = (y * y) / (y + k);
+  return c * (yNew / y);
+}
+
 float3 ApplyZoneNearBlackProtect(float3 c, float strength) {
   if (strength <= 1e-4f) return c;
-  float y = Luma709(max(c, 0.0f));
+  float y = renodx::color::y::from::BT709(max(c, 0.0f));
   // Selective micro-lift ONLY in [0.0005 .. 0.05] for bunker/tunnel readability;
-  // Strictly identity at 0.0 (pure OLED black) and above 0.06!
+  // Strictly identity at 0.0 (pure OLED black) and above 0.065!
   float mask = smoothstep(0.0f, 0.004f, y) * (1.0f - smoothstep(0.016f, 0.065f, y));
   return c * (1.0f + strength * 0.28f * mask);
 }
 
-// Smooth rational highlight compressor: identity up to shoulderStart, smoothly approaches peakRatio
-float CompressHighlightScalar(float x, float shoulderStart, float peakRatio) {
-  if (x <= shoulderStart) return x;
-  float range = max(peakRatio - shoulderStart, 0.05f);
-  float d = x - shoulderStart;
-  return shoulderStart + range * (d / (d + range));
+float3 ApplyHighlightChromaPolish(float3 color, float peakRatio, float hiSat, float blowout) {
+  if (abs(hiSat - 1.0f) <= 1e-4f && blowout <= 1e-4f) {
+    return color;
+  }
+  float y = renodx::color::y::from::BT709(color);
+  if (y <= 1e-6f) return color;
+
+  float3 lab = renodx::color::oklab::from::BT709(color);
+  float hiWeight = smoothstep(0.55f, 2.20f, y);
+  float peakNorm = saturate((y - 0.85f) / max(peakRatio - 0.85f, 0.25f));
+
+  // Highlight Saturation boost/cut (fades gently near extreme peak)
+  float satMult = lerp(1.0f, hiSat, hiWeight * (1.0f - 0.55f * peakNorm));
+  // Organic filmic desaturation toward peak (blowout / dechroma)
+  float blowoutMult = lerp(1.0f, max(1.0f - 0.72f * blowout, 0.15f), pow(peakNorm, 1.35f));
+
+  lab.yz *= (satMult * blowoutMult);
+  return renodx::color::bt709::from::OkLab(lab);
 }
 
-// RenoDRT-style Zone HDR Tone Mapper (Luminance + Per-Channel Hybrid + OKLab Hue Restore)
-float3 TonemapZoneHDR_RenoDRT(float3 x, float peakRatio, float whitePoint) {
+// ----------------------------------------------------------------------------
+// Exact Vanilla SDR Tonemappers (1:1 parity with X-Ray DXR F6/Insert modes 0..4)
+// Used for Off (Vanilla SDR), Split-Screen A/B Left, and Vanilla+ base curve
+// ----------------------------------------------------------------------------
+float3 TonemapVanillaSDR_ACES(float3 x) {
   x = max(x, 0.0f);
-  float yIn = Luma709(x);
-  if (yIn <= 1e-7f) return 0.0f;
-
-  // Filmic midtone & toe shaping (keeps S.T.A.L.K.E.R.'s grounded, moody density)
-  float wpScale = clamp(whitePoint / 6.0f, 0.5f, 2.5f);
-  float shoulderStart = lerp(0.55f, 0.92f, saturate((peakRatio - 1.5f) / 4.5f));
-
-  // 1) Luminance-mapped HDR path (preserves rich chroma in anomalies, fires, sunsets)
-  float yMapped = CompressHighlightScalar(yIn, shoulderStart, peakRatio);
-  float3 lumMapped = x * (yMapped / yIn);
-
-  // 2) Per-channel compressed path (natural highlight desaturation toward peak)
-  float3 perChan;
-  perChan.r = CompressHighlightScalar(x.r, shoulderStart, peakRatio);
-  perChan.g = CompressHighlightScalar(x.g, shoulderStart, peakRatio);
-  perChan.b = CompressHighlightScalar(x.b, shoulderStart, peakRatio);
-
-  // Adaptive blowout blend: clean saturation in midtones, organic roll-off at extreme peaks
-  float peakNorm = saturate((yMapped - shoulderStart) / max(peakRatio - shoulderStart, 0.1f));
-  float blowoutFactor = saturate(ZONE_HDR_BLOWOUT * pow(peakNorm, 1.35f) / wpScale);
-  float3 hybrid = lerp(lumMapped, perChan, blowoutFactor);
-
-  // OKLab hue correction + subtle highlight chroma polish (keeps campfires amber-orange, never acid yellow)
-  float3 labIn  = BT709ToOKLab(x / max(yIn, 1e-4f));
-  float3 labOut = BT709ToOKLab(max(hybrid, 0.0f));
-  float cIn  = length(labIn.yz);
-  float cOut = length(labOut.yz);
-  if (cIn > 1e-5f && cOut > 1e-5f) {
-    float2 dirIn  = labIn.yz / cIn;
-    float2 dirOut = labOut.yz / cOut;
-    float2 dirBlend = normalize(lerp(dirOut, dirIn, ZONE_HDR_HUE_CORRECTION));
-    float hiBoost = lerp(1.0f, ZONE_HDR_HIGHLIGHT_SAT, smoothstep(0.6f, 2.2f, yMapped) * (1.0f - 0.65f * peakNorm));
-    labOut.yz = dirBlend * (cOut * hiBoost);
-    hybrid = max(OKLabToBT709(labOut), 0.0f);
-  }
-
-  return ClampToBT2020InBT709(hybrid);
+  return saturate((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f));
 }
 
-// Mode 0: ACES Filmic Extended HDR (AP1 working space + OKLab hue stability)
-float3 TonemapZoneHDR_ACES(float3 x, float peakRatio, float whitePoint) {
-  static const float3x3 sRGBToAP1 = float3x3(
-      0.61319f, 0.33951f, 0.04737f,
-      0.07021f, 0.91634f, 0.01345f,
-      0.02062f, 0.10957f, 0.86961f);
-  static const float3x3 AP1TosRGB = float3x3(
-       1.70505f, -0.62179f, -0.08326f,
-      -0.13026f,  1.14080f, -0.01055f,
-      -0.02400f, -0.12897f,  1.15297f);
-
-  float3 ap1 = max(mul(sRGBToAP1, max(x, 0.0f)), 0.0f);
-  // Subtle ACES RRT sweetening (96% saturation in AP1)
-  float yAp1 = dot(ap1, float3(0.272229f, 0.674082f, 0.0536895f));
-  ap1 = lerp(yAp1.xxx, ap1, 0.96f);
-
-  // Apply Zone HDR curve in AP1 then return to BT.709 with hue check
-  float3 srgbPre = max(mul(AP1TosRGB, ap1), 0.0f);
-  // Slight ACES toe contrast (~1.06 around mid-gray) before HDR compression
-  float y = Luma709(srgbPre);
-  if (y > 1e-6f) {
-    float toeFactor = lerp(1.06f, 1.0f, saturate(y / 0.35f));
-    srgbPre *= pow(max(y / 0.18f, 1e-5f), toeFactor - 1.0f);
-  }
-  return TonemapZoneHDR_RenoDRT(srgbPre, peakRatio, whitePoint);
-}
-
-// Mode 1 (CONSIGLIATO): AgX Punchy Midtones + True RenoDRT Zone HDR Extension
-float3 TonemapZoneHDR_AgX(float3 x, float peakRatio, float whitePoint) {
-  // Subtle AgX inset matrix for organic highlight purity (clouds, fog, sky shafts)
+float3 TonemapVanillaSDR_AgX(float3 x) {
   static const float3x3 agxInset = float3x3(
       0.8424791f, 0.0784336f, 0.0792237f,
       0.0423282f, 0.8784686f, 0.0791661f,
@@ -312,79 +224,259 @@ float3 TonemapZoneHDR_AgX(float3 x, float peakRatio, float whitePoint) {
        1.1968790f, -0.0980209f, -0.0990297f,
       -0.0528969f,  1.1519030f, -0.0989612f,
       -0.0529716f, -0.0980435f,  1.1510740f);
-
-  x = max(x, 0.0f);
-  float3 inset = max(mul(agxInset, x), 0.0f);
-  float3 mapped = TonemapZoneHDR_RenoDRT(inset, peakRatio, whitePoint);
-  float3 outset = max(mul(agxOutset, mapped), 0.0f);
-
-  // Preserve AgX Punchy micro-contrast in dark/midtones without clipping HDR highlights
-  float y = Luma709(outset);
-  if (y > 1e-6f) {
-    float punch = lerp(1.09f, 1.0f, smoothstep(0.12f, 1.4f, y));
-    float yNew = 0.18f * pow(max(y / 0.18f, 1e-5f), punch);
-    outset *= (yNew / y);
-    outset = lerp(Luma709(outset).xxx, outset, lerp(1.06f, 1.0f, smoothstep(0.8f, peakRatio, y)));
-  }
-  return ClampToBT2020InBT709(max(outset, 0.0f));
+  float3 v = max(mul(agxInset, max(x, 0.0f)), 1e-10f);
+  v = saturate((log2(v) + 12.47393f) / 16.5f);
+  float3 v2 = v * v;
+  float3 v4 = v2 * v2;
+  v = 15.5f * v4 * v2 - 40.14f * v4 * v + 31.96f * v4 - 6.868f * v2 * v + 0.4298f * v2 + 0.1191f * v - 0.00232f;
+  v = max(mul(agxOutset, saturate(v)), 0.0f);
+  return saturate(pow(v, 2.2f));
 }
 
-// Mode 2: Khronos PBR Neutral Extended HDR (massima fedelta' albedi/giornate plumbee)
-float3 TonemapZoneHDR_KhronosHDR(float3 x, float peakRatio) {
+float3 TonemapVanillaSDR_Khronos(float3 x) {
   x = max(x, 0.0f);
   float mn = min(x.r, min(x.g, x.b));
   float offset = (mn < 0.08f) ? (mn - 6.25f * mn * mn) : 0.04f;
   x = max(x - offset, 0.0f);
-
   float peak = max(x.r, max(x.g, x.b));
-  float startCompression = 0.76f;
-  if (peak <= startCompression) return x;
-
-  float d = max(peakRatio - startCompression, 0.1f);
-  float newPeak = peakRatio - (d * d) / (peak + d - startCompression);
+  const float startCompression = 0.76f;
+  if (peak <= startCompression) return saturate(x);
+  const float d = 1.0f - startCompression;
+  float newPeak = 1.0f - (d * d) / (peak + d - startCompression);
   float3 scaled = x * (newPeak / max(peak, 1e-5f));
-
-  // Gentle desaturation only at extreme peaks
-  float g = 1.0f - 1.0f / (1.0f + 0.12f * (peak - newPeak));
-  return ClampToBT2020InBT709(lerp(scaled, newPeak.xxx, g * 0.55f));
+  float g = 1.0f - 1.0f / (1.0f + 0.15f * (peak - newPeak));
+  return saturate(lerp(scaled, newPeak.xxx, g));
 }
 
-// Mode 3: Uncharted 2 / Hable Extended HDR (contrasto classico SoC cupo)
-float3 TonemapZoneHDR_HableHDR(float3 x, float peakRatio, float whitePoint) {
-  x = max(x, 0.0f);
-  // Classic Hable shadow toe + smooth HDR extension
-  float y = Luma709(x);
-  if (y > 1e-6f) {
-    float toe = lerp(1.12f, 1.0f, smoothstep(0.02f, 0.45f, y));
-    x *= pow(max(y / 0.18f, 1e-5f), toe - 1.0f);
-  }
-  return TonemapZoneHDR_RenoDRT(x, peakRatio, whitePoint);
+float3 HableCurveSDR(float3 x) {
+  return ((x * (0.15f * x + 0.05f) + 0.004f) / (x * (0.15f * x + 0.50f) + 0.06f)) - (0.02f / 0.30f);
 }
 
-// Mode 4: Gran Turismo (Uchimura) Native HDR Curve (P = peakRatio)
-float3 TonemapZoneHDR_GT(float3 x, float peakRatio) {
+float3 TonemapVanillaSDR_Hable(float3 x, float whitePoint) {
+  float wp = max(whitePoint, 1.5f);
+  float3 curr = HableCurveSDR(max(x, 0.0f) * 2.0f);
+  float3 whiteScale = 1.0f / max(HableCurveSDR(wp.xxx), 1e-4f);
+  return saturate(curr * whiteScale);
+}
+
+float3 TonemapVanillaSDR_GT(float3 x) {
   x = max(x, 0.0f);
-  float P = max(peakRatio, 1.2f);  // Max display brightness relative to paper white
-  float a = 1.0f;                  // Contrast
-  float m = 0.22f;                 // Linear section start
-  float l = 0.40f;                 // Linear section length
-  float c = 1.28f;                 // Black tightness (OLED friendly)
-  float b = 0.0f;                  // Pedestal (0 = pure OLED black)
-
-  float l0 = ((P - m) * l) / a;
-  float S0 = m + l0;
-  float S1 = m + a * l0;
-  float C2 = (a * P) / max(P - S1, 1e-4f);
-  float CP = -C2 / P;
-
+  const float P = 1.0f;
+  const float a = 1.0f;
+  const float m = 0.22f;
+  const float l = 0.40f;
+  const float c = 1.33f;
+  const float l0 = ((P - m) * l) / a;
+  const float S0 = m + l0;
+  const float S1 = m + a * l0;
+  const float C2 = (a * P) / max(P - S1, 1e-4f);
+  const float CP = -C2 / P;
   float3 w0 = 1.0f - smoothstep(0.0f, m, x);
   float3 w2 = step(m + l0, x);
   float3 w1 = 1.0f - w0 - w2;
-
-  float3 T = m * pow(max(x / m, 1e-6f), c) + b;
+  float3 T = m * pow(max(x / m, 1e-6f), c);
   float3 L = m + a * (x - m);
   float3 S = P - (P - S1) * exp(CP * (x - S0));
-  return ClampToBT2020InBT709(max(T * w0 + L * w1 + S * w2, 0.0f));
+  return saturate(T * w0 + L * w1 + S * w2);
+}
+
+float3 EvaluateVanillaSDR(float3 x, uint tmMode, float wp) {
+  if (tmMode == 0u) return TonemapVanillaSDR_ACES(x);
+  if (tmMode == 1u) return TonemapVanillaSDR_AgX(x);
+  if (tmMode == 2u) return TonemapVanillaSDR_Khronos(x);
+  if (tmMode == 3u) return TonemapVanillaSDR_Hable(x, wp);
+  return TonemapVanillaSDR_GT(x);
+}
+
+// ----------------------------------------------------------------------------
+// 4 Reference RenoDX HDR Tone Mapping Engines
+// ----------------------------------------------------------------------------
+
+// Engine 1: Vanilla+ (Faithful Extended SDR - Exact Vanilla SDR Shadows/Midtones + Neutwo HDR Highlights)
+float3 TonemapHDR_VanillaPlus(
+    float3 sceneLinear,
+    float compPeakRatio,
+    uint tmMode,
+    float wp,
+    int hueProc,
+    float hueCorr,
+    float hiSat,
+    float blowout) {
+  float3 c = max(sceneLinear, 0.0f);
+  float yIn = renodx::color::y::from::BT709(c);
+  if (yIn <= 1e-7f) return 0.0f;
+
+  // 1) Exact Vanilla SDR tone curve on shadows & midtones
+  float3 sdrVanilla = EvaluateVanillaSDR(c, tmMode, wp);
+
+  // 2) Neutral HDR vs Neutral SDR luminance delta (C-infinity Neutwo curve)
+  float3 sdrNeutral = renodx::tonemap::neutwo::BT709(c, 1.0f, 100.0f);
+  float3 hdrLum     = renodx::tonemap::neutwo::BT709(c, compPeakRatio, 100.0f);
+  float3 hdrPerCh   = renodx::tonemap::neutwo::PerChannel(c, compPeakRatio.xxx, float3(100.0f, 100.0f, 100.0f));
+
+  float yHdrLum = renodx::color::y::from::BT709(hdrLum);
+  float peakNorm = saturate((yHdrLum - 0.80f) / max(compPeakRatio - 0.80f, 0.25f));
+  float3 hdrTarget = lerp(hdrLum, hdrPerCh, saturate(blowout * pow(peakNorm, 1.30f)));
+
+  // 3) UpgradeToneMap: exact Vanilla shadows/midtones + seamless HDR highlight extension
+  float yHdr  = renodx::color::y::from::BT709(hdrTarget);
+  float ySdrN = renodx::color::y::from::BT709(sdrNeutral);
+  float ySdrV = renodx::color::y::from::BT709(sdrVanilla);
+
+  float ratio = 1.0f;
+  if (yHdr < ySdrN) {
+    ratio = renodx::math::DivideSafe(yHdr, ySdrN, 1.0f);
+  } else {
+    float yDelta = max(0.0f, yHdr - ySdrN);
+    float yNew = ySdrV + yDelta;
+    ratio = (ySdrV > 1e-6f) ? (yNew / ySdrV) : 0.0f;
+  }
+
+  float3 upgraded = sdrVanilla * ratio;
+
+  // Preserve organic chromaticity from untonemapped HDR highlights above SDR white
+  float hiBlend = smoothstep(0.85f, 2.50f, yHdr);
+  float3 hdrColorAtUpY = hdrTarget * renodx::math::DivideSafe(renodx::color::y::from::BT709(upgraded), yHdr, 1.0f);
+  upgraded = lerp(upgraded, hdrColorAtUpY, hiBlend * 0.45f);
+
+  // Smooth C-infinity ceiling at compPeakRatio (zero hard clipping)
+  float yUp = renodx::color::y::from::BT709(upgraded);
+  if (yUp > compPeakRatio * 0.90f) {
+    float yCap = renodx::tonemap::Neutwo(yUp, compPeakRatio, compPeakRatio * 12.0f);
+    upgraded *= renodx::math::DivideSafe(yCap, yUp, 1.0f);
+  }
+
+  // Perceptual Hue restoration (OKLab / ICtCp / Darktable UCS) + Highlight Saturation
+  if (hueCorr > 1e-4f) {
+    upgraded = renodx::color::correct::Hue(upgraded, c, hueCorr, hueProc);
+  }
+  upgraded = ApplyHighlightChromaPolish(upgraded, compPeakRatio, hiSat, blowout);
+  return upgraded;
+}
+
+// Engine 2: Official RenoDRT (Daniele Evo / Neutwo / Hermite Spline BT.2408)
+float3 TonemapHDR_RenoDRT(
+    float3 sceneLinear,
+    float compPeakRatio,
+    float exposure,
+    float highlights,
+    float shadows,
+    float contrast,
+    float saturation,
+    float hiSat,
+    float blowout,
+    float flare,
+    float hueCorr,
+    float hueProc,
+    float method) {
+  float3 c = max(sceneLinear, 0.0f);
+  if (renodx::color::y::from::BT709(c) <= 1e-7f) return 0.0f;
+
+  renodx::tonemap::renodrt::Config cfg = renodx::tonemap::renodrt::config::Create();
+  cfg.nits_peak = compPeakRatio * 100.0f;
+  cfg.mid_gray_value = 0.18f;
+  cfg.mid_gray_nits = 18.0f;  // Anchors 0.18 -> 0.18 (1:1 SDR midtone brightness)
+  cfg.exposure = exposure;
+  cfg.highlights = highlights;
+  cfg.shadows = shadows;
+  cfg.contrast = contrast;
+  cfg.saturation = saturation;
+  cfg.dechroma = blowout;
+  cfg.blowout = clamp(-(hiSat - 1.0f) * 0.5f, -0.5f, 0.5f);
+  // Small positive floor avoids 0/0 in Daniele when flare == 0 on near-black pixels
+  cfg.flare = max(0.035f * flare * flare, 1e-6f);
+  cfg.hue_correction_strength = hueCorr;
+  cfg.hue_correction_source = c;
+  cfg.hue_correction_type = renodx::tonemap::renodrt::config::hue_correction_type::CUSTOM;
+  cfg.hue_correction_method = hueProc;
+  cfg.working_color_space = 0.0f;  // BT.709 extended linear
+  cfg.clamp_color_space = 1.0f;    // BT.2020 Wide Color Gamut!
+  cfg.clamp_peak = -1.0f;
+  cfg.white_clip = 100.0f;
+
+  if (method < 0.5f) {
+    cfg.tone_map_method = renodx::tonemap::renodrt::config::tone_map_method::DANIELE;
+  } else if (method < 1.5f) {
+    cfg.tone_map_method = renodx::tonemap::renodrt::config::tone_map_method::NEUTWO;
+  } else {
+    cfg.tone_map_method = renodx::tonemap::renodrt::config::tone_map_method::HERMITE_SPLINE;
+  }
+
+  return renodx::tonemap::renodrt::BT709(c, cfg);
+}
+
+// Engine 3: Official PsychoV30 (Stockman-Sharpe LMS Physiological Cone-Response Model)
+float3 TonemapHDR_PsychoV30(
+    float3 sceneLinear,
+    float compPeakRatio,
+    float exposure,
+    float highlights,
+    float shadows,
+    float contrast,
+    float saturation,
+    float hiSat,
+    float blowout,
+    float flare,
+    bool useGamutCompress) {
+  float3 c = ApplyLinearFlare(max(sceneLinear, 0.0f), flare);
+  if (renodx::color::y::from::BT709(c) <= 1e-7f) return 0.0f;
+
+  float3 mapped = renodx::tonemap::psychov::psychotm_test30(
+      c,
+      compPeakRatio,
+      exposure,
+      highlights,
+      shadows,
+      contrast,
+      saturation,
+      1.0f,
+      100.0f,
+      1.0f,
+      1.0f,
+      0,
+      1.0f,
+      float3(0.18f, 0.18f, 0.18f),
+      float3(0.18f, 0.18f, 0.18f),
+      useGamutCompress ? 1.0f : 0.0f,
+      1,  // Target volume: BT.2020 cube (Wide Color Gamut)
+      1.0f,
+      renodx::tonemap::psychov::PSYCHO30_AUTO_COMPRESSION_SENTINEL,
+      renodx::tonemap::psychov::PSYCHO30_SOURCE_BOUNDARY_BT709);
+
+  if (abs(hiSat - 1.0f) > 1e-4f || blowout > 1e-4f) {
+    mapped = ApplyHighlightChromaPolish(mapped, compPeakRatio, hiSat, blowout * 0.5f);
+  }
+  return mapped;
+}
+
+// Engine 4: Official ACES 1.3 Native (RGC + RRT + ODT calibrated to exact Peak Nits)
+float3 TonemapHDR_ACES13(
+    float3 sceneLinear,
+    float compPeakRatio,
+    float paperWhiteNits,
+    int hueProc,
+    float hueCorr,
+    float hiSat,
+    float blowout) {
+  float3 c = max(sceneLinear, 0.0f);
+  if (renodx::color::y::from::BT709(c) <= 1e-7f) return 0.0f;
+
+  static const float ACES_MID_GRAY = 0.10f;
+  static const float ACES_MIN = 0.0001f;
+  const float midGrayScale = 0.18f / ACES_MID_GRAY;  // 1.8f
+
+  float acesMin = (ACES_MIN / max(paperWhiteNits, 40.0f)) / midGrayScale;
+  float acesMax = compPeakRatio / midGrayScale;
+
+  float3 mapped = renodx::tonemap::aces::RGCAndRRTAndODT(c, acesMin * 48.0f, acesMax * 48.0f);
+  mapped = (mapped / 48.0f) * midGrayScale;
+
+  if (hueCorr > 1e-4f) {
+    // Soft hue restoration so ACES retains filmic character while preventing yellow-clipped fire
+    mapped = renodx::color::correct::Hue(mapped, c, hueCorr * 0.55f, hueProc);
+  }
+  mapped = ApplyHighlightChromaPolish(mapped, compPeakRatio, hiSat, blowout * 0.5f);
+  return mapped;
 }
 
 // ----------------------------------------------------------------------------
@@ -532,9 +624,12 @@ float3 ComputePixelPQ(int2 px, uint dispW, uint dispH, float autoExp) {
   if (IsBadColor(col)) col = 0.0f;
 
   // Debug views (F10)
+
+  // Debug views (F10)
   if (tonemapParams.w != 0u) {
-    float3 dbgLin = pow(saturate(col), 2.2f);
-    return LinearNitsToPQ(dbgLin * ZONE_HDR_PAPER_WHITE_NITS);
+    float3 dbgLin = renodx::color::gamma::DecodeSafe(saturate(col), 2.2f);
+    float3 dbg2020 = max(renodx::color::bt2020::from::BT709(dbgLin), 0.0f);
+    return renodx::color::pq::EncodeSafe(dbg2020 * max(RENODX_DIFFUSE_WHITE_NITS, 40.0f), 1.0f);
   }
 
   // Depth load (render res with jitter offset) + 5-tap cross minDepth for HUD weapon protection
@@ -741,13 +836,23 @@ float3 ComputePixelPQ(int2 px, uint dispW, uint dispH, float autoExp) {
   }
 
   // 5) 5-Mip HDR Bloom (ResourceDescriptorHeap[25])
+
+  // 5) 5-Mip HDR Bloom (ResourceDescriptorHeap[25]) with RenoDX HDR Bloom scaling
   float bloomInt = max(0.0f, postFxParams0.x);
+  bool isSplitLeftPx = (RENODX_TONE_MAP_TYPE >= 0.5f &&
+                        STALKER_DEBUG_MODE > 0.5f && STALKER_DEBUG_MODE < 1.5f &&
+                        uv.x < STALKER_SPLIT_POSITION);
+  bool useHdrPath = (RENODX_TONE_MAP_TYPE >= 0.5f) && !isSplitLeftPx;
+  if (useHdrPath) {
+    bloomInt *= max(STALKER_CUSTOM_BLOOM, 0.0f);
+  }
   if (bloomInt > 1e-5f) {
     float3 bloom = texBloom.SampleLevel(g_SampClamp, uv, 0).rgb;
     if (!IsBadColor(bloom)) {
       col += max(bloom, 0.0f) * bloomInt;
     }
   }
+
 
   // 6) 3D Ray-Traced Rain Streaks (exact 2-layer DDA + RayQuery + Dynamic Lights + Sun)
   float rainDens = saturate(rainParams.w);
@@ -860,12 +965,19 @@ float3 ComputePixelPQ(int2 px, uint dispW, uint dispH, float autoExp) {
     }
   }
 
-  // 7) Main Color Grading + Zone HDR Tonemapping vs Night Vision (NVG)
-  float3 outLinRelPW = 0.0f; // Linear display-referred HDR where 1.0 = Paper White (203 nits)
-  float peakRatio = max(ZONE_HDR_PEAK_NITS / max(ZONE_HDR_PAPER_WHITE_NITS, 40.0f), 1.25f);
+
+  // 7) Main Color Grading + Reference RenoDX HDR Tone Mapping vs Night Vision (NVG)
+  float paperWhite = max(RENODX_DIFFUSE_WHITE_NITS, 40.0f);
+  float sdrWhite   = isSplitLeftPx ? 203.0f : paperWhite;
+  float peakNits   = max(RENODX_PEAK_WHITE_NITS, paperWhite);
+  float gammaMode  = RENODX_GAMMA_CORRECTION;
+  float compPeakRatio = ComputeCompensatedPeakRatio(peakNits / paperWhite, gammaMode);
+  bool useGamutCompress = (STALKER_GAMUT_COMPRESSION >= 0.5f);
+
+  float3 outLinRelPW = 0.0f;
 
   if (weatherTexIds.w == 0u) {
-    // --- Standard Path Tracing Mode ---
+    // --- Standard Path Tracing Mode (X-Ray DXR native grading parameters) ---
     float expScale = tonemapGrade.x * autoExp;
     float3 c = max(col, 0.0f) * expScale;
 
@@ -915,33 +1027,67 @@ float3 ComputePixelPQ(int2 px, uint dispW, uint dispH, float autoExp) {
       c = max(lerp(y.xxx, c, sTot), 0.0f);
     }
 
-    // OLED Near-Black Detail Protection (preserves bunker detail while keeping 0.0 strictly 0.0)
-    c = ApplyZoneNearBlackProtect(c, ZONE_HDR_NEAR_BLACK_PROTECT);
 
-    // Zone HDR Tone Mapping (all 5 modes from F6/Insert menu upgraded to true HDR!)
     float wp = colorGrade0.x;
     uint tmMode = ptTuning.x;
-    if (tmMode == 0u) {
-      outLinRelPW = TonemapZoneHDR_ACES(c, peakRatio, wp);
-    } else if (tmMode == 1u) {
-      outLinRelPW = TonemapZoneHDR_AgX(c, peakRatio, wp);
-    } else if (tmMode == 2u) {
-      outLinRelPW = TonemapZoneHDR_KhronosHDR(c, peakRatio);
-    } else if (tmMode == 3u) {
-      outLinRelPW = TonemapZoneHDR_HableHDR(c, peakRatio, wp);
+
+    if (!useHdrPath) {
+      // Exact 1:1 Vanilla SDR (Off mode or Split-Screen A/B Left Reference)
+      outLinRelPW = EvaluateVanillaSDR(c, tmMode, wp);
     } else {
-      outLinRelPW = TonemapZoneHDR_GT(c, peakRatio);
+      float exposure   = max(RENODX_TONE_MAP_EXPOSURE, 0.05f);
+      float highlights = max(RENODX_TONE_MAP_HIGHLIGHTS, 0.05f);
+      float shadows    = max(RENODX_TONE_MAP_SHADOWS, 0.05f);
+      float contrast   = max(RENODX_TONE_MAP_CONTRAST, 0.05f);
+      float saturation = max(RENODX_TONE_MAP_SATURATION, 0.0f);
+      float hiSat      = max(RENODX_TONE_MAP_HIGHLIGHT_SAT, 0.0f);
+      float blowout    = saturate(RENODX_TONE_MAP_BLOWOUT);
+      float flare      = saturate(RENODX_TONE_MAP_FLARE);
+      float hueCorr    = saturate(RENODX_TONE_MAP_HUE_CORRECTION);
+      int hueProc      = (RENODX_TONE_MAP_HUE_PROCESSOR > 1.5f) ? 2 :
+                         ((RENODX_TONE_MAP_HUE_PROCESSOR > 0.5f) ? 1 : 0);
+
+      // Selective OLED Near-Black micro-detail (identity at 0.0 pure black!)
+      c = ApplyZoneNearBlackProtect(c, STALKER_SHADOW_FLOOR_PROTECT);
+
+      float tmType = RENODX_TONE_MAP_TYPE;
+      if (tmType < 1.5f) {
+        // Mode 1: Vanilla+ (Faithful Extended SDR)
+        c = ApplyLinearFlare(c, flare);
+        c = renodx::color::grade::UserColorGrading(
+            c, exposure, highlights, shadows, contrast, saturation, 0.0f, 0.0f);
+        outLinRelPW = TonemapHDR_VanillaPlus(
+            c, compPeakRatio, tmMode, wp, hueProc, hueCorr, hiSat, blowout);
+      } else if (tmType < 2.5f) {
+        // Mode 2: Official RenoDRT (Daniele Evo / Neutwo / Hermite Spline BT.2408)
+        outLinRelPW = TonemapHDR_RenoDRT(
+            c, compPeakRatio,
+            exposure, highlights, shadows, contrast, saturation,
+            hiSat, blowout, flare, hueCorr, (float)hueProc, STALKER_RENO_DRT_METHOD);
+      } else if (tmType < 3.5f) {
+        // Mode 3: Official PsychoV30 (Stockman-Sharpe LMS Physiological Cone Response)
+        outLinRelPW = TonemapHDR_PsychoV30(
+            c, compPeakRatio,
+            exposure, highlights, shadows, contrast, saturation,
+            hiSat, blowout, flare, useGamutCompress);
+      } else {
+        // Mode 4: Official ACES 1.3 Native (RGC + RRT + ODT)
+        c = ApplyLinearFlare(c, flare);
+        c = renodx::color::grade::UserColorGrading(
+            c, exposure, highlights, shadows, contrast, saturation, 0.0f, 0.0f);
+        outLinRelPW = TonemapHDR_ACES13(
+            c, compPeakRatio, paperWhite, hueProc, hueCorr, hiSat, blowout);
+      }
     }
 
-    // Gamma / Midtones (HDR-safe: does NOT clip > 1.0!)
+    // In-game Gamma / Midtones (WCG-safe SignPow: never clips > 1.0 or negative WCG!)
     float gammaVal = colorGrade0.y;
     if (abs(gammaVal - 1.0f) > 0.001f) {
       float invG = 1.0f / clamp(gammaVal, 0.5f, 2.0f);
-      // Apply gamma relative to 1.0 smoothly so highlights scale naturally
-      outLinRelPW = SafePow3(outLinRelPW, invG);
+      outLinRelPW = renodx::math::SignPow(outLinRelPW, invG.xxx);
     }
 
-    // Vignette (HDR-safe: multiplies linearly without clamping > 1.0)
+    // Vignette (HDR & WCG-safe linear multiply)
     float vig = saturate(postFxParams1.z);
     if (vig > 1e-4f) {
       float2 vd = float2(centered.x * 1.12f, centered.y);
@@ -1011,11 +1157,11 @@ float3 ComputePixelPQ(int2 px, uint dispW, uint dispH, float autoExp) {
       }
       nvgSdr = saturate((tCol + (n1 - 0.5f) * noiseNvg * 0.08f) * tubeVig) * tubeMask;
     }
-    // Convert NVG to linear display-referred HDR with comfortable ceiling (1.15x paper white)
-    outLinRelPW = SafePow3(nvgSdr, 2.2f) * ZONE_HDR_NVG_MAX_MULT;
+    // Convert NVG to linear display-referred HDR (comfortable ceiling, 1.0x in Vanilla SDR)
+    outLinRelPW = renodx::color::gamma::DecodeSafe(nvgSdr, 2.2f) * (useHdrPath ? ZONE_HDR_NVG_MAX_MULT : 1.0f);
   }
 
-  // 8) OGSR Game Post-FX (radiation static, damage/bleeding, blackout fade — HDR-safe!)
+  // 8) OGSR Game Post-FX (radiation static, damage/bleeding, blackout fade - HDR & WCG-safe!)
   if (dofParams1.w > 0.5f) {
     float noiseInt = saturate(gamePP0.z);
     float grayF    = saturate(gamePP0.w);
@@ -1030,8 +1176,8 @@ float3 ComputePixelPQ(int2 px, uint dispW, uint dispH, float autoExp) {
     if (hasBase || noiseInt >= 1e-4f || grayF >= 1e-4f || hasAdd) {
       if (!hasBase) colBase = float3(0.5f, 0.5f, 0.5f);
 
-      // Apply OGSR PP in perceptual Gamma 2.2 (unclamped > 1.0 so HDR highlights survive!)
-      float3 g22 = SafePow3(outLinRelPW, 1.0f / 2.2f);
+      // Apply OGSR PP in perceptual Extended Gamma 2.2 (SignPow preserves >1.0 HDR & WCG!)
+      float3 g22 = renodx::color::gamma::EncodeSafe(outLinRelPW, 2.2f);
       if (grayF > 1e-4f) {
         float gVal = dot(g22, grayCol);
         g22 = lerp(g22, gVal.xxx, grayF);
@@ -1046,13 +1192,24 @@ float3 ComputePixelPQ(int2 px, uint dispW, uint dispH, float autoExp) {
         float nSpk = smoothstep(0.988f, 1.0f, float(hB >> 8) * 5.960464e-8f) * (noiseInt * 0.45f);
         g22 = lerp(g22, g22 * nMul + nSpk, saturate(noiseInt * 0.85f));
       }
-      g22 = max((g22 * colBase + colAdd) * 2.0f, 0.0f);
-      outLinRelPW = SafePow3(g22, 2.2f);
+      g22 = (g22 * colBase + colAdd) * 2.0f;
+      if (!useHdrPath) g22 = saturate(g22);
+      outLinRelPW = renodx::color::gamma::DecodeSafe(g22, 2.2f);
     }
   }
 
-  // Convert linear HDR (nits) -> Perceptual PQ [0..1] for HDR-safe FidelityFX CAS
-  return LinearNitsToPQ(outLinRelPW * ZONE_HDR_PAPER_WHITE_NITS);
+  // Convert to TRUE display-referred linear nits (applying Gamma Correction on 3D HDR)
+  float3 outNitsBT709;
+  if (useHdrPath) {
+    float3 displayRelPW = ApplyGammaTo3D(outLinRelPW, gammaMode);
+    outNitsBT709 = displayRelPW * paperWhite;
+  } else {
+    outNitsBT709 = saturate(outLinRelPW) * sdrWhite;
+  }
+
+  // Encode into BT.2020 ST.2084 PQ [0..1] for WCG-safe FidelityFX CAS!
+  float3 outNitsBT2020 = ConvertBT709ToBT2020Safe(outNitsBT709, useHdrPath && useGamutCompress);
+  return renodx::color::pq::EncodeSafe(outNitsBT2020, 1.0f);
 }
 
 // ----------------------------------------------------------------------------
@@ -1076,7 +1233,7 @@ void main(
     }
   }
 
-  // Populate 10x10 shared tile (8x8 + 1px border) in PQ [0..1]
+  // Populate 10x10 shared tile (8x8 + 1px border) in BT.2020 ST.2084 PQ [0..1]
   int2 tileOrigin = int2(gid.xy * 8u) - int2(1, 1);
   if (gidx < 100u) {
     uint ty = gidx / 10u;
@@ -1094,7 +1251,13 @@ void main(
 
   if (dtid.x >= dispW || dtid.y >= dispH) return;
 
-  // 9) HDR-Safe FidelityFX CAS (running in perceptual ST.2084 PQ [0..1]!)
+  float2 mainUv = (float2(dtid.xy) + 0.5f) / float2(max(1u, dispW), max(1u, dispH));
+  bool isSplitLeftMain = (RENODX_TONE_MAP_TYPE >= 0.5f &&
+                          STALKER_DEBUG_MODE > 0.5f && STALKER_DEBUG_MODE < 1.5f &&
+                          mainUv.x < STALKER_SPLIT_POSITION);
+  bool useHdrMain = (RENODX_TONE_MAP_TYPE >= 0.5f) && !isSplitLeftMain;
+
+  // 9) WCG + HDR-Safe FidelityFX CAS (running in perceptual BT.2020 ST.2084 PQ [0..1]!)
   uint cx = gtid.x + 1u;
   uint cy = gtid.y + 1u;
   float3 pq = s_CasTile[cy][cx];
@@ -1114,28 +1277,42 @@ void main(
     pq = saturate((pq + w * (b + d + f + h)) / (1.0f + 4.0f * w));
   }
 
-  // 10) HDR-Safe Film Grain (attenuates to 0 at pure OLED black & extreme highlights)
+  // 10a) Original X-Ray DXR Film Grain (when selected or in Vanilla SDR mode)
+  bool useRenodxGrain = (useHdrMain && STALKER_FILM_GRAIN_TYPE >= 0.5f);
   float grainAmt = max(0.0f, postFxParams2.x);
-  if (tonemapParams.w == 0u && grainAmt > 1e-4f) {
+  if (tonemapParams.w == 0u && !useRenodxGrain && grainAmt > 1e-4f) {
     uint h = XxHash32(dtid.x, dtid.y, resolutionFrame.z);
     float rnd = float((h & 65535u) ^ (h >> 16)) * 3.051804e-5f - 1.0f;
-    float yPq = Luma709(pq);
+    float yPq = renodx::color::y::from::BT2020(pq);
     float mask = smoothstep(0.01f, 0.14f, yPq) * (1.0f - 0.5f * abs(yPq * 2.0f - 1.0f));
     pq = saturate(pq + rnd * (grainAmt * 0.45f * mask));
   }
 
-  // Decode PQ -> Linear Nits -> Final Output
-  float3 outNits = PQToLinearNits(pq);
-  float3 outLinRelPW = outNits / max(ZONE_HDR_PAPER_WHITE_NITS, 40.0f);
+  // Decode BT.2020 PQ -> Linear Nits -> BT.709 WCG container
+  float3 outNitsBT2020 = renodx::color::pq::DecodeSafe(pq, 1.0f);
+  float3 outNitsBT709  = renodx::color::bt709::from::BT2020(outNitsBT2020);
+  if (IsBadColor(outNitsBT709)) outNitsBT709 = 0.0f;
 
-#if ZONE_HDR_DIRECT_SCRGB
-  // Direct Linear scRGB (1.0 = 80 nits)
-  float3 finalOut = outNits / 80.0f;
-#else
-  // Extended Gamma 2.2 (1.0 = Paper White, >1.0 = HDR Highlights)
-  // Native alpha-blending for OGSR DX11 2D UI/HUD + decoded to scRGB by StalkerDXR_ZoneHDR_Output.fx
-  float3 finalOut = SafePow3(outLinRelPW, 1.0f / 2.2f);
-#endif
+  // 10b) RenoDX Perceptual Film Grain (Bartleson/Kodak model - zero noise in pure OLED black!)
+  if (tonemapParams.w == 0u && useRenodxGrain && STALKER_FILM_GRAIN_STR > 1e-4f) {
+    float pw = max(RENODX_DIFFUSE_WHITE_NITS, 40.0f);
+    float seed = frac(float(resolutionFrame.z & 4095u) * 0.6180339887f);
+    float3 relPW = outNitsBT709 / pw;
+    relPW = renodx::effects::ApplyFilmGrain(
+        relPW,
+        mainUv,
+        seed,
+        STALKER_FILM_GRAIN_STR * 0.045f,
+        1.0f);
+    outNitsBT709 = relPW * pw;
+  }
+
+  // Independent UI scaling: divide by UI nits so swapchain_final recovers exact 3D nits
+  // while native DX11 2D HUD/PDA/Menus stay at comfortable graphics_white_nits!
+  float uiNits = max(RENODX_GRAPHICS_WHITE_NITS, 40.0f);
+  float3 outRelUI = outNitsBT709 / uiNits;
+  float encodeGammaMode = (useHdrMain || isSplitLeftMain) ? RENODX_GAMMA_CORRECTION : 1.0f;
+  float3 finalOut = EncodeBackbufferSafe(outRelUI, encodeGammaMode);
 
   g_Output[dtid.xy] = float4(finalOut, 1.0f);
 }
