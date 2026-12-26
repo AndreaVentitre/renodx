@@ -4,7 +4,11 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
+#include <set>
+#include <span>
 #include <sstream>
+#include <unordered_map>
 
 #include <deps/imgui/imgui.h>
 #include <include/reshade.hpp>
@@ -118,6 +122,173 @@ bool OnCreateSharedResourceView(
     << " from " << old_format << " to " << desc.format << ")";
   reshade::log::message(reshade::log::level::info, s.str().c_str());
   return true;
+}
+
+// Restricts cb13 injection on D3D12 to xrDXR.dll's own root signatures so FSR 3.1 FG /
+// Streamline middleware layouts are left untouched. D3D11 is always allowed (-nodx12sc).
+// Root DWORD accounting mirrors mods::shader::OnCreatePipelineLayout (pre-injection cost).
+bool OnCreatePipelineLayoutFilter(
+    reshade::api::device* device,
+    std::span<reshade::api::pipeline_layout_param> params) {
+  if (device->get_api() != reshade::api::device_api::d3d12) return true;
+
+  uint32_t cbv_index = 0u;
+  uint32_t root_dwords = 0u;
+  const auto is_root_view_type = [](reshade::api::descriptor_type type) {
+    return type == reshade::api::descriptor_type::constant_buffer
+           || type == reshade::api::descriptor_type::buffer_shader_resource_view
+           || type == reshade::api::descriptor_type::buffer_unordered_access_view
+           || type == reshade::api::descriptor_type::acceleration_structure;
+  };
+  for (const auto& param : params) {
+    switch (param.type) {
+      case reshade::api::pipeline_layout_param_type::descriptor_table:
+        if (param.descriptor_table.count != 0u && param.descriptor_table.ranges[0].count != 0u) ++root_dwords;
+        for (uint32_t i = 0u; i < param.descriptor_table.count; ++i) {
+          const auto& range = param.descriptor_table.ranges[i];
+          if (range.type == reshade::api::descriptor_type::constant_buffer
+              && range.dx_register_space == 0u
+              && cbv_index < range.dx_register_index + range.count) {
+            cbv_index = range.dx_register_index + range.count;
+          }
+        }
+        break;
+      case reshade::api::pipeline_layout_param_type::push_constants:
+        if (param.push_constants.dx_register_space == 0u
+            && cbv_index < param.push_constants.dx_register_index + param.push_constants.count) {
+          cbv_index = param.push_constants.dx_register_index + param.push_constants.count;
+        } else {
+          root_dwords += param.push_constants.count;
+        }
+        break;
+      case reshade::api::pipeline_layout_param_type::push_descriptors:
+        if (param.push_descriptors.count != 0u) {
+          root_dwords += (param.push_descriptors.count == 1u && param.push_descriptors.binding == 0u
+                          && is_root_view_type(param.push_descriptors.type))
+                             ? 2u
+                             : 1u;
+        }
+        if (param.push_descriptors.type == reshade::api::descriptor_type::constant_buffer
+            && param.push_descriptors.dx_register_space == 0u
+            && cbv_index < param.push_descriptors.dx_register_index + param.push_descriptors.count) {
+          cbv_index = param.push_descriptors.dx_register_index + param.push_descriptors.count;
+        }
+        break;
+      case reshade::api::pipeline_layout_param_type::descriptor_table_with_static_samplers:
+      case reshade::api::pipeline_layout_param_type::push_descriptors_with_static_samplers: {
+        const auto& table = param.descriptor_table_with_static_samplers;
+        const bool is_pdss = param.type == reshade::api::pipeline_layout_param_type::push_descriptors_with_static_samplers;
+        if (is_pdss && table.count != 0u && table.ranges[0].static_samplers != nullptr) break;  // static sampler param: 0 DWORDs
+        if (table.count != 0u && table.ranges[0].count != 0u) {
+          if (is_pdss && table.count == 1u && table.ranges[0].count == 1u && table.ranges[0].binding == 0u) {
+            root_dwords += is_root_view_type(table.ranges[0].type) ? 2u : 1u;
+          } else {
+            for (uint32_t i = 0u; i < table.count; ++i) {
+              const auto& range = table.ranges[i];
+              if (range.count == 0u) continue;
+              if (range.type == reshade::api::descriptor_type::sampler && range.static_samplers != nullptr) continue;
+              ++root_dwords;
+              break;
+            }
+          }
+        }
+        for (uint32_t i = 0u; i < table.count; ++i) {
+          const auto& range = table.ranges[i];
+          if (range.type == reshade::api::descriptor_type::constant_buffer
+              && range.dx_register_space == 0u
+              && cbv_index < range.dx_register_index + range.count) {
+            cbv_index = range.dx_register_index + range.count;
+          }
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  // Pre-injection param counts: 18 (31 DWORDs, static sampler at 17), 6 (7 DWORDs, static sampler at 5),
+  // 3 (6 DWORDs). The 4-param / 4-DWORD layout and FSR 3.1 FG layouts are excluded.
+  const auto param_count = static_cast<uint32_t>(params.size());
+  const bool allowed = (param_count == 18u && root_dwords == 31u)
+                       || (param_count == 6u && root_dwords == 7u)
+                       || (param_count == 3u && root_dwords == 6u);
+
+  static std::mutex mutex;
+  static std::set<uint64_t> logged;
+  const uint64_t key = (static_cast<uint64_t>(param_count) << 33) | (static_cast<uint64_t>(root_dwords) << 1) | (allowed ? 1u : 0u);
+  const std::lock_guard lock(mutex);
+  if (logged.insert(key).second) {
+    std::stringstream s;
+    s << "stalker_dxr::OnCreatePipelineLayoutFilter(D3D12 " << (allowed ? "allowed" : "skipped")
+      << " param_count=" << param_count << " root_dwords=" << root_dwords << ")";
+    reshade::log::message(reshade::log::level::info, s.str().c_str());
+  }
+  return allowed;
+}
+
+// Temporary read-only diagnostics: large D3D12 RGBA8 / RGBA16F textures (FG buffers).
+bool OnCreateD3D12ResourceDiagnostic(
+    reshade::api::device* device,
+    reshade::api::resource_desc& desc,
+    reshade::api::subresource_data* /*initial_data*/,
+    reshade::api::resource_usage initial_state) {
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return false;
+  if (desc.type != reshade::api::resource_type::texture_2d) return false;
+  if (desc.texture.width < 1920u || desc.texture.height < 1080u) return false;
+  switch (desc.texture.format) {
+    case reshade::api::format::r8g8b8a8_unorm:
+    case reshade::api::format::r8g8b8a8_unorm_srgb:
+    case reshade::api::format::r8g8b8a8_typeless:
+    case reshade::api::format::r16g16b16a16_float:
+    case reshade::api::format::r16g16b16a16_typeless:
+      break;
+    default:
+      return false;
+  }
+
+  std::stringstream s;
+  s << "stalker_dxr::OnCreateD3D12ResourceDiagnostic(" << desc.texture.width << "x" << desc.texture.height
+    << " format=" << desc.texture.format
+    << " usage=0x" << std::hex << static_cast<uint32_t>(desc.usage)
+    << " flags=0x" << static_cast<uint32_t>(desc.flags)
+    << " heap=" << std::dec << static_cast<uint32_t>(desc.heap)
+    << " initial_state=0x" << std::hex << static_cast<uint32_t>(initial_state) << std::dec << ")";
+  reshade::log::message(reshade::log::level::info, s.str().c_str());
+  return false;
+}
+
+// Temporary read-only diagnostics: first 3 Present calls per swapchain.
+void OnPresentDiagnostic(
+    reshade::api::command_queue* /*queue*/,
+    reshade::api::swapchain* swapchain,
+    const reshade::api::rect* /*source_rect*/,
+    const reshade::api::rect* /*dest_rect*/,
+    uint32_t /*dirty_rect_count*/,
+    const reshade::api::rect* /*dirty_rects*/) {
+  if (swapchain == nullptr) return;
+  auto* device = swapchain->get_device();
+  if (device == nullptr) return;
+  static std::mutex mutex;
+  static std::unordered_map<reshade::api::swapchain*, uint32_t> present_counts;
+  {
+    const std::lock_guard lock(mutex);
+    if (++present_counts[swapchain] > 3u) return;
+  }
+
+  const auto back_buffer = swapchain->get_current_back_buffer();
+  if (back_buffer.handle == 0u) return;
+  const auto desc = device->get_resource_desc(back_buffer);
+  std::stringstream s;
+  s << "stalker_dxr::OnPresentDiagnostic(thread=" << GetCurrentThreadId()
+    << " swapchain=" << "0x" << std::hex << reinterpret_cast<uintptr_t>(swapchain) << std::dec
+    << " api=" << static_cast<uint32_t>(device->get_api())
+    << " buffers=" << swapchain->get_back_buffer_count()
+    << " index=" << swapchain->get_current_back_buffer_index()
+    << " " << desc.texture.width << "x" << desc.texture.height
+    << " format=" << desc.texture.format
+    << " usage=0x" << std::hex << static_cast<uint32_t>(desc.usage) << std::dec << ")";
+  reshade::log::message(reshade::log::level::info, s.str().c_str());
 }
 
 void OnInitSwapchainInfo(reshade::api::swapchain* swapchain, bool /*resize*/) {
@@ -899,12 +1070,17 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::mods::shader::allow_multiple_push_constants = true;
       renodx::mods::shader::expected_constant_buffer_index = 13;
       renodx::mods::shader::expected_constant_buffer_space = 0;
+      renodx::mods::shader::on_create_pipeline_layout = OnCreatePipelineLayoutFilter;
 
       reshade::register_event<reshade::addon_event::create_resource>(OnCreateSharedBackbufferResource);
+      reshade::register_event<reshade::addon_event::create_resource>(OnCreateD3D12ResourceDiagnostic);
+      reshade::register_event<reshade::addon_event::present>(OnPresentDiagnostic);
       reshade::register_event<reshade::addon_event::create_resource_view>(OnCreateSharedResourceView);
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchainInfo);
       break;
     case DLL_PROCESS_DETACH:
+      reshade::unregister_event<reshade::addon_event::present>(OnPresentDiagnostic);
+      reshade::unregister_event<reshade::addon_event::create_resource>(OnCreateD3D12ResourceDiagnostic);
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchainInfo);
       reshade::unregister_event<reshade::addon_event::create_resource_view>(OnCreateSharedResourceView);
       reshade::unregister_event<reshade::addon_event::create_resource>(OnCreateSharedBackbufferResource);
