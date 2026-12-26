@@ -3,6 +3,8 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdint>
+#include <sstream>
 
 #include <deps/imgui/imgui.h>
 #include <include/reshade.hpp>
@@ -11,6 +13,8 @@
 
 #include "../../mods/shader.hpp"
 #include "../../mods/swapchain.hpp"
+#include "../../utils/bitwise.hpp"
+#include "../../utils/format.hpp"
 #include "../../utils/settings.hpp"
 #include "./shared.h"
 
@@ -22,23 +26,102 @@ namespace {
 ShaderInjectData shader_injection = {};
 float current_settings_mode = 0.f;  // 0 = Simple, 1 = Advanced
 
-std::atomic<uint64_t> g_tonemap_dispatch_count = 0;
+std::atomic<uint32_t> g_active_tonemap_hash = 0u;
 std::atomic<bool> g_display_info_valid = false;
 std::atomic<bool> g_display_hdr_enabled = false;
 std::atomic<float> g_detected_peak_nits = 0.f;
 std::atomic<float> g_detected_sdr_white_nits = 203.f;
 
 renodx::mods::shader::CustomShaders custom_shaders = {
-    // Hash of bin_x64\dxr_shaders\tonemap_cs.cso (X-Ray DXR Path Tracing v0.1-beta)
+    // Embedded compute tonemapper in bin_x64\xrDXR.dll (X-Ray DXR Path Tracing v0.2-beta)
+    CustomShaderEntryCallback(0xF87000C3, [](reshade::api::command_list*) {
+      g_active_tonemap_hash.store(0xF87000C3u, std::memory_order_relaxed);
+      return true;
+    }),
+    // Standalone bin_x64\dxr_shaders\tonemap_cs.cso (X-Ray DXR Path Tracing v0.1-beta)
     CustomShaderEntryCallback(0x276C52D2, [](reshade::api::command_list*) {
-      g_tonemap_dispatch_count.fetch_add(1, std::memory_order_relaxed);
+      g_active_tonemap_hash.store(0x276C52D2u, std::memory_order_relaxed);
       return true;
     }),
 };
 
+// In Native DX12 SwapChain mode, xrDXR.dll creates a cross-API D3D11/D3D12 shared NT-handle
+// R8G8B8A8_UNORM texture (SRV | RTV) for OGSR 2D UI compositing and CopyResource to the D3D12
+// swapchain backbuffer. Upgrading it to R16G16B16A16_FLOAT promotes sharedBackbuf12, sharedOut12
+// (tonemap u6), and hudlessTex12 (DLSS-G / FSR 3.1 FG / XeSS-FG HUD-less input) in unison.
+bool OnCreateSharedBackbufferResource(
+    reshade::api::device* device,
+    reshade::api::resource_desc& desc,
+    reshade::api::subresource_data* /*initial_data*/,
+    reshade::api::resource_usage /*initial_state*/) {
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d11) return false;
+  if (desc.type != reshade::api::resource_type::texture_2d) return false;
+  if (desc.texture.format != reshade::api::format::r8g8b8a8_unorm
+      && desc.texture.format != reshade::api::format::r8g8b8a8_typeless) {
+    return false;
+  }
+  if (desc.texture.levels != 1u || desc.texture.depth_or_layers != 1u || desc.texture.samples != 1u) {
+    return false;
+  }
+  if (!renodx::utils::bitwise::HasFlag(desc.flags, reshade::api::resource_flags::shared_nt_handle)) {
+    return false;
+  }
+  constexpr auto required_usage = reshade::api::resource_usage::render_target
+                                  | reshade::api::resource_usage::shader_resource;
+  if (!renodx::utils::bitwise::HasFlag(desc.usage, required_usage)) return false;
+
+  const auto old_format = desc.texture.format;
+  desc.texture.format = reshade::api::format::r16g16b16a16_float;
+
+  std::stringstream s;
+  s << "stalker_dxr::OnCreateSharedBackbufferResource(Upgraded shared D3D11 backbuffer "
+    << desc.texture.width << "x" << desc.texture.height
+    << " from " << old_format << " to " << desc.texture.format
+    << ", usage=0x" << std::hex << static_cast<uint32_t>(desc.usage)
+    << ", flags=0x" << static_cast<uint32_t>(desc.flags) << std::dec << ")";
+  reshade::log::message(reshade::log::level::info, s.str().c_str());
+  return true;
+}
+
+// Rewrites explicit 8-bit RGBA8 SRV/RTV/UAV views targeting upgraded R16G16B16A16_FLOAT
+// textures across D3D11 and D3D12 (covers explicit xrDXR views and FSR 3.1 FG proxy views).
+bool OnCreateSharedResourceView(
+    reshade::api::device* device,
+    reshade::api::resource resource,
+    reshade::api::resource_usage usage_type,
+    reshade::api::resource_view_desc& desc) {
+  if (device == nullptr || resource.handle == 0u) return false;
+  const auto api = device->get_api();
+  if (api != reshade::api::device_api::d3d11 && api != reshade::api::device_api::d3d12) return false;
+  if (desc.format != reshade::api::format::r8g8b8a8_unorm
+      && desc.format != reshade::api::format::r8g8b8a8_unorm_srgb
+      && desc.format != reshade::api::format::r8g8b8a8_typeless) {
+    return false;
+  }
+
+  const auto resource_desc = device->get_resource_desc(resource);
+  if (resource_desc.type != reshade::api::resource_type::texture_2d) return false;
+  if (resource_desc.texture.format != reshade::api::format::r16g16b16a16_float
+      && resource_desc.texture.format != reshade::api::format::r16g16b16a16_typeless) {
+    return false;
+  }
+
+  const auto old_format = desc.format;
+  desc.format = reshade::api::format::r16g16b16a16_float;
+
+  std::stringstream s;
+  s << "stalker_dxr::OnCreateSharedResourceView(Upgraded view on "
+    << (api == reshade::api::device_api::d3d12 ? "D3D12" : "D3D11")
+    << " resource=" << PRINT_PTR(resource.handle)
+    << " (" << resource_desc.texture.width << "x" << resource_desc.texture.height << ")"
+    << " usage=0x" << std::hex << static_cast<uint32_t>(usage_type) << std::dec
+    << " from " << old_format << " to " << desc.format << ")";
+  reshade::log::message(reshade::log::level::info, s.str().c_str());
+  return true;
+}
+
 void OnInitSwapchainInfo(reshade::api::swapchain* swapchain, bool /*resize*/) {
   if (swapchain == nullptr) return;
-  if (swapchain->get_device()->get_api() == reshade::api::device_api::d3d12) return;
 
   const auto info = renodx::utils::swapchain::GetDisplayInfo(swapchain, false);
   if (info.output_desc.has_value()) {
@@ -155,13 +238,19 @@ renodx::utils::settings::Settings settings = {
         .can_reset = false,
         .label = "RuntimeStatus",
         .on_draw = []() {
-          const uint64_t dispatches = g_tonemap_dispatch_count.load(std::memory_order_relaxed);
-          if (dispatches > 0) {
-            ImGui::TextColored(ImVec4(0.32f, 0.90f, 0.45f, 1.0f),
-                               "X-Ray DXR Tonemap (0x276C52D2): ACTIVE");
-          } else {
-            ImGui::TextColored(ImVec4(1.00f, 0.74f, 0.22f, 1.0f),
-                               "X-Ray DXR Tonemap (0x276C52D2): Waiting for 3D scene (or check xrDXR.dll version)");
+          switch (g_active_tonemap_hash.load(std::memory_order_relaxed)) {
+            case 0xF87000C3u:
+              ImGui::TextColored(ImVec4(0.32f, 0.90f, 0.45f, 1.0f),
+                                 "X-Ray DXR Tonemap: 0xF87000C3 (v0.2-beta) ACTIVE");
+              break;
+            case 0x276C52D2u:
+              ImGui::TextColored(ImVec4(0.32f, 0.90f, 0.45f, 1.0f),
+                                 "X-Ray DXR Tonemap: 0x276C52D2 (v0.1-beta) ACTIVE");
+              break;
+            default:
+              ImGui::TextColored(ImVec4(1.00f, 0.74f, 0.22f, 1.0f),
+                                 "X-Ray DXR Tonemap: Waiting for 3D scene (supports 0xF87000C3 v0.2-beta / 0x276C52D2 v0.1-beta)");
+              break;
           }
 
           if (g_display_info_valid.load(std::memory_order_relaxed)) {
@@ -777,20 +866,31 @@ renodx::utils::settings::Settings settings = {
 
 extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX - S.T.A.L.K.E.R. X-Ray DXR";
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION =
-    "Reference 16-bit scRGB HDR Mod for S.T.A.L.K.E.R. OGSR + X-Ray DXR Path Tracing (v1.0 RC1)";
+    "Reference 16-bit scRGB HDR Mod for S.T.A.L.K.E.R. OGSR + X-Ray DXR Path Tracing (v1.1 RC1)";
 
 BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   switch (fdw_reason) {
     case DLL_PROCESS_ATTACH:
       if (!reshade::register_addon(h_module)) return FALSE;
 
-      // Upgrade only the DX11 swapchain without touching xrDXR.dll's D3D12 device.
-      // use_resource_cloning with empty swap_chain_upgrade_targets clones ONLY the backbuffer
-      // so swapchain_final runs on Present (Extended Gamma 2.2 -> linear BT.2020/scRGB).
-      renodx::mods::swapchain::ignored_device_apis = {reshade::api::device_api::d3d12};
       renodx::mods::swapchain::use_resource_cloning = true;
-      renodx::mods::swapchain::swap_chain_proxy_vertex_shader = __swap_chain_proxy_vertex_shader;
-      renodx::mods::swapchain::swap_chain_proxy_pixel_shader = __swapchain_final;
+      renodx::mods::swapchain::prevent_multiple_flip_swapchains_per_window = false;
+      renodx::mods::swapchain::swap_chain_proxy_shaders = {
+          {
+              reshade::api::device_api::d3d11,
+              {
+                  .vertex_shader = __swap_chain_proxy_vertex_shader_dx11,
+                  .pixel_shader = __swapchain_final_dx11,
+              },
+          },
+          {
+              reshade::api::device_api::d3d12,
+              {
+                  .vertex_shader = __swap_chain_proxy_vertex_shader_dx12,
+                  .pixel_shader = __swapchain_final_dx12,
+              },
+          },
+      };
       renodx::mods::swapchain::expected_constant_buffer_index = 13;
       renodx::mods::swapchain::expected_constant_buffer_space = 0;
 
@@ -800,10 +900,14 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::mods::shader::expected_constant_buffer_index = 13;
       renodx::mods::shader::expected_constant_buffer_space = 0;
 
+      reshade::register_event<reshade::addon_event::create_resource>(OnCreateSharedBackbufferResource);
+      reshade::register_event<reshade::addon_event::create_resource_view>(OnCreateSharedResourceView);
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchainInfo);
       break;
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchainInfo);
+      reshade::unregister_event<reshade::addon_event::create_resource_view>(OnCreateSharedResourceView);
+      reshade::unregister_event<reshade::addon_event::create_resource>(OnCreateSharedBackbufferResource);
       reshade::unregister_addon(h_module);
       break;
   }

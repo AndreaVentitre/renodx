@@ -18,19 +18,21 @@
     "scRGB"
   ],
   "status": "beta",
-  "version": "1.0.0-rc.1",
+  "version": "1.1.0-rc.1",
   "notes": [
-    "Requires S.T.A.L.K.E.R.: Shadow of Chernobyl running OGSR Engine x64 with the X-Ray DXR Path Tracing mod (xrDXR.dll, tonemap shader CRC32 0x276C52D2).",
+    "Requires S.T.A.L.K.E.R.: Shadow of Chernobyl running OGSR Engine x64 with X-Ray DXR Path Tracing v0.2-beta (0xF87000C3) or v0.1-beta (0x276C52D2).",
+    "Supports both Native DX12 SwapChain (including NVIDIA DLSS 4.5 FG, AMD FSR 3.1 FG, and Intel XeSS-FG with 16-bit HDR HUD-less UI separation) and -nodx12sc DirectX 11 SwapChain fallback.",
     "Does not support vanilla 2007 DX9 S.T.A.L.K.E.R. or OGSR without X-Ray DXR.",
     "Install ReShade with Full Add-on Support as dxgi.dll (DirectX 10/11/12) in bin_x64 and enable Windows HDR before launching.",
-    "Leave X-Ray DXR's F6 menu Auto-Exposure and Tonemapper active; Vanilla+ respects all 5 in-game tone curves (ACES, AgX, Khronos, Hable, GT)."
+    "Leave X-Ray DXR's F6/Insert menu Auto-Exposure and Tonemapper active; Vanilla+ respects all 5 calibrated tone curves (ACES, AgX Punchy, PBR Neutral, Uncharted 2, Gran Turismo).",
+    "Known upstream X-Ray DXR v0.2-beta issue: hot-switching Frame Generation backends (e.g. FSR 3.1 FG -> DLSS FG) in-game can crash xrDXR.dll; restart the game after changing FG backend."
   ],
   "deploy": {
     "steam_appid": 4500,
     "game_exe": "xrEngine.exe",
     "process_name": "xrEngine.exe",
     "reshade_preferred_name": "dxgi.dll",
-    "api": "d3d11",
+    "api": "d3d12",
     "architecture": [
       "x64"
     ]
