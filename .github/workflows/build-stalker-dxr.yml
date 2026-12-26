@@ -2,6 +2,12 @@ name: Build Stalker DXR Addon
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/games/stalker_dxr/**'
+      - '.github/workflows/build-stalker-dxr.yml'
 
 jobs:
   build:
