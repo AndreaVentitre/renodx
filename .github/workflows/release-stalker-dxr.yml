@@ -1,0 +1,231 @@
+name: Build & Release RenoDX S.T.A.L.K.E.R. X-Ray DXR
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+        type: string
+      prerelease:
+        description: 'Mark release as a prerelease'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up shader tools
+        shell: pwsh
+        run: .\scripts\setup-dev-env.ps1 -Update -Tools dxc,slang,glslang,spirv-tools
+
+      - name: Set up Clang (x64)
+        uses: egor-tensin/setup-clang@v1
+        with:
+          version: latest
+          platform: x64
+
+      - name: Set up MSVC environment (amd64)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - name: Ensure Ninja is available
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            $vsNinja = Get-ChildItem -Path 'C:\Program Files\Microsoft Visual Studio' -Filter 'ninja.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($vsNinja) {
+              $vsNinja.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              Write-Host "Added VS Ninja: $($vsNinja.FullName)"
+            } else {
+              choco install ninja -y
+            }
+          } else {
+            Write-Host "Ninja found: $((Get-Command ninja).Source)"
+          }
+
+      - name: Configure CMake (clang-x64)
+        shell: pwsh
+        run: cmake --preset clang-x64
+
+      - name: Build stalker_dxr (Release)
+        shell: pwsh
+        run: cmake --build --preset clang-x64-release --target stalker_dxr --parallel
+
+      - name: Package ZIP and compute SHA-256
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { $env:INPUT_TAG }
+          $tag = $tag.Trim()
+          if (-not $tag) {
+            throw 'Release tag is empty.'
+          }
+
+          $addonPath = 'build\Release\renodx-stalker_dxr.addon64'
+          if (-not (Test-Path -LiteralPath $addonPath)) {
+            $found = Get-ChildItem -Path 'build' -Recurse -Filter 'renodx-stalker_dxr.addon64' -File |
+              Sort-Object LastWriteTime -Descending |
+              Select-Object -First 1
+            if (-not $found) {
+              throw 'Built file renodx-stalker_dxr.addon64 not found under build\.'
+            }
+            $addonPath = $found.FullName
+          }
+          Write-Host "Using built addon: $addonPath"
+
+          if (-not (Test-Path -LiteralPath 'LICENSE')) {
+            throw 'LICENSE file not found in repository root.'
+          }
+
+          $stageDir = 'dist\stage'
+          if (Test-Path -LiteralPath 'dist') {
+            Remove-Item -LiteralPath 'dist' -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path "$stageDir\bin_x64" | Out-Null
+
+          Copy-Item -LiteralPath $addonPath -Destination "$stageDir\bin_x64\renodx-stalker_dxr.addon64" -Force
+          Copy-Item -LiteralPath 'LICENSE' -Destination "$stageDir\LICENSE" -Force
+
+          $repoUrl = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)"
+          $readmeLines = @(
+            "RenoDX for S.T.A.L.K.E.R. X-Ray DXR ($tag)"
+            "=========================================="
+            ""
+            "Requirements"
+            "------------"
+            "- S.T.A.L.K.E.R.: Shadow of Chernobyl with OGSR Engine x64 + X-Ray DXR Path Tracing"
+            "- ReShade 6.x with full add-on support (download from https://reshade.me)"
+            "- Windows HDR enabled in Windows Display Settings"
+            ""
+            "Installation"
+            "------------"
+            "1. Install ReShade 6.x (with full add-on support) for bin_x64\xrEngine.exe"
+            "   using the DirectX 10/11/12 API."
+            "2. Extract this archive directly into your S.T.A.L.K.E.R. X-Ray DXR root folder"
+            "   so that renodx-stalker_dxr.addon64 is placed inside bin_x64\."
+            "3. Enable HDR in Windows Display Settings (disable Windows Auto HDR for xrEngine.exe)."
+            "4. Launch the game and press Home to open the ReShade overlay and configure RenoDX."
+            ""
+            "Notes"
+            "-----"
+            "- This package intentionally excludes dxgi.dll, ReShade.ini, and all game files."
+            "- Always install ReShade from https://reshade.me."
+            ""
+            "Links & Credits"
+            "---------------"
+            "- Repository: $repoUrl"
+            "- RenoDX (MIT License): https://github.com/clshortfuse/renodx"
+            "- S.T.A.L.K.E.R. X-Ray DXR / OGSR Engine"
+          )
+          Set-Content -LiteralPath "$stageDir\README.txt" -Value ($readmeLines -join "`r`n") -Encoding utf8
+
+          $zipName = "renodx-stalker_dxr-$tag.zip"
+          $zipPath = "dist\$zipName"
+          $rawPath = 'dist\renodx-stalker_dxr.addon64'
+
+          Copy-Item -LiteralPath $addonPath -Destination $rawPath -Force
+          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
+
+          $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
+          $rawHash = (Get-FileHash -LiteralPath $rawPath -Algorithm SHA256).Hash
+
+          $notesLines = @(
+            "## RenoDX for S.T.A.L.K.E.R. X-Ray DXR — ``$tag``"
+            ""
+            "Native 16-bit HDR & Wide Color Gamut add-on for **S.T.A.L.K.E.R. X-Ray DXR / OGSR**, built on the [RenoDX](https://github.com/clshortfuse/renodx) framework."
+            ""
+            "### Requirements"
+            "- **ReShade 6.x with full add-on support** ([reshade.me](https://reshade.me))"
+            "- **Windows HDR** enabled in Display Settings"
+            "- S.T.A.L.K.E.R.: Shadow of Chernobyl running **OGSR Engine x64 + X-Ray DXR**"
+            ""
+            "### Installation"
+            "1. Install ReShade 6.x (full add-on support) for ``bin_x64\xrEngine.exe`` (DirectX 10/11/12)."
+            "2. Download ``$zipName`` and extract it into your S.T.A.L.K.E.R. X-Ray DXR root folder (places ``renodx-stalker_dxr.addon64`` inside ``bin_x64\``)."
+            "   *(Alternatively, download ``renodx-stalker_dxr.addon64`` directly and copy it into ``bin_x64\``.)*"
+            "3. Launch the game and press ``Home`` to configure RenoDX in the ReShade overlay."
+            ""
+            "> **Note:** ``dxgi.dll``, ``ReShade.ini``, and game files are intentionally excluded from this release."
+            ""
+            "### SHA-256 Checksums"
+            "| File | SHA-256 |"
+            "| :--- | :--- |"
+            "| ``$zipName`` | ``$zipHash`` |"
+            "| ``renodx-stalker_dxr.addon64`` | ``$rawHash`` |"
+            ""
+            "### Credits"
+            "- [RenoDX](https://github.com/clshortfuse/renodx) (``clshortfuse/renodx``, MIT License)"
+            "- S.T.A.L.K.E.R. X-Ray DXR / OGSR"
+          )
+          Set-Content -LiteralPath 'dist\release-notes.md' -Value ($notesLines -join "`n") -Encoding utf8
+
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RAW_PATH=$rawPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $tag = $env:RELEASE_TAG
+          $zip = $env:ZIP_PATH
+          $raw = $env:RAW_PATH
+          $title = "RenoDX S.T.A.L.K.E.R. X-Ray DXR $tag"
+          $isPrerelease = $env:INPUT_PRERELEASE -eq 'true'
+
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag 2>$null | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+
+          if ($exists) {
+            Write-Host "Release $tag already exists. Updating assets and release notes..."
+            gh release upload $tag $zip $raw --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
+
+            $editArgs = @('release', 'edit', $tag, '--title', $title, '--notes-file', 'dist\release-notes.md')
+            if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+              $editArgs += if ($isPrerelease) { '--prerelease' } else { '--prerelease=false' }
+            }
+            & gh @editArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed with exit code $LASTEXITCODE" }
+          } else {
+            Write-Host "Creating new release $tag..."
+            $createArgs = @(
+              'release', 'create', $tag, $zip, $raw,
+              '--title', $title,
+              '--notes-file', 'dist\release-notes.md'
+            )
+            if ($env:GITHUB_REF_TYPE -ne 'tag') {
+              $createArgs += @('--target', $env:GITHUB_SHA)
+            }
+            if ($isPrerelease) {
+              $createArgs += '--prerelease'
+            }
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
+          }
