@@ -8,7 +8,6 @@
 #include <set>
 #include <span>
 #include <sstream>
-#include <unordered_map>
 
 #include <deps/imgui/imgui.h>
 #include <include/reshade.hpp>
@@ -227,68 +226,11 @@ bool OnCreatePipelineLayoutFilter(
   return allowed;
 }
 
-// Temporary read-only diagnostics: large D3D12 RGBA8 / RGBA16F textures (FG buffers).
-bool OnCreateD3D12ResourceDiagnostic(
-    reshade::api::device* device,
-    reshade::api::resource_desc& desc,
-    reshade::api::subresource_data* /*initial_data*/,
-    reshade::api::resource_usage initial_state) {
-  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return false;
-  if (desc.type != reshade::api::resource_type::texture_2d) return false;
-  if (desc.texture.width < 1920u || desc.texture.height < 1080u) return false;
-  switch (desc.texture.format) {
-    case reshade::api::format::r8g8b8a8_unorm:
-    case reshade::api::format::r8g8b8a8_unorm_srgb:
-    case reshade::api::format::r8g8b8a8_typeless:
-    case reshade::api::format::r16g16b16a16_float:
-    case reshade::api::format::r16g16b16a16_typeless:
-      break;
-    default:
-      return false;
-  }
-
-  std::stringstream s;
-  s << "stalker_dxr::OnCreateD3D12ResourceDiagnostic(" << desc.texture.width << "x" << desc.texture.height
-    << " format=" << desc.texture.format
-    << " usage=0x" << std::hex << static_cast<uint32_t>(desc.usage)
-    << " flags=0x" << static_cast<uint32_t>(desc.flags)
-    << " heap=" << std::dec << static_cast<uint32_t>(desc.heap)
-    << " initial_state=0x" << std::hex << static_cast<uint32_t>(initial_state) << std::dec << ")";
-  reshade::log::message(reshade::log::level::info, s.str().c_str());
-  return false;
-}
-
-// Temporary read-only diagnostics: first 3 Present calls per swapchain.
-void OnPresentDiagnostic(
-    reshade::api::command_queue* /*queue*/,
-    reshade::api::swapchain* swapchain,
-    const reshade::api::rect* /*source_rect*/,
-    const reshade::api::rect* /*dest_rect*/,
-    uint32_t /*dirty_rect_count*/,
-    const reshade::api::rect* /*dirty_rects*/) {
-  if (swapchain == nullptr) return;
-  auto* device = swapchain->get_device();
-  if (device == nullptr) return;
-  static std::mutex mutex;
-  static std::unordered_map<reshade::api::swapchain*, uint32_t> present_counts;
-  {
-    const std::lock_guard lock(mutex);
-    if (++present_counts[swapchain] > 3u) return;
-  }
-
-  const auto back_buffer = swapchain->get_current_back_buffer();
-  if (back_buffer.handle == 0u) return;
-  const auto desc = device->get_resource_desc(back_buffer);
-  std::stringstream s;
-  s << "stalker_dxr::OnPresentDiagnostic(thread=" << GetCurrentThreadId()
-    << " swapchain=" << "0x" << std::hex << reinterpret_cast<uintptr_t>(swapchain) << std::dec
-    << " api=" << static_cast<uint32_t>(device->get_api())
-    << " buffers=" << swapchain->get_back_buffer_count()
-    << " index=" << swapchain->get_current_back_buffer_index()
-    << " " << desc.texture.width << "x" << desc.texture.height
-    << " format=" << desc.texture.format
-    << " usage=0x" << std::hex << static_cast<uint32_t>(desc.usage) << std::dec << ")";
-  reshade::log::message(reshade::log::level::info, s.str().c_str());
+// Clears resource_upgrade_infos on non-D3D12 devices so -nodx12sc (D3D11 swapchain) never
+// clones D3D11 textures while D3D12 keeps the DLSS-G / FSR 3.1 FG proxy buffer upgrade.
+void OnInitDevice(reshade::api::device* device) {
+  if (device == nullptr || device->get_api() == reshade::api::device_api::d3d12) return;
+  renodx::utils::resource::upgrade::SetUpgradeInfos(device, {});
 }
 
 void OnInitSwapchainInfo(reshade::api::swapchain* swapchain, bool /*resize*/) {
@@ -1045,6 +987,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       if (!reshade::register_addon(h_module)) return FALSE;
 
       renodx::mods::swapchain::use_resource_cloning = true;
+      renodx::mods::swapchain::use_resource_cloning_dx12_only = true;
       renodx::mods::swapchain::prevent_multiple_flip_swapchains_per_window = false;
       renodx::mods::swapchain::swap_chain_proxy_shaders = {
           {
@@ -1065,6 +1008,21 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::mods::swapchain::expected_constant_buffer_index = 13;
       renodx::mods::swapchain::expected_constant_buffer_space = 0;
 
+      // Upgrade swapchain-sized D3D12 R8G8B8A8_UNORM proxy/interpolation buffers created by
+      // Streamline DLSS-G (usage=0x1ccc) and AMD FSR 3.1 FG (usage=0x1cc8) to R16G16B16A16_FLOAT,
+      // while leaving internal render-resolution textures untouched.
+      renodx::mods::swapchain::resource_upgrade_infos.push_back({
+          .old_format = reshade::api::format::r8g8b8a8_unorm,
+          .new_format = reshade::api::format::r16g16b16a16_float,
+          .use_resource_view_cloning = true,
+          .dimensions = {
+              .width = renodx::utils::resource::ResourceUpgradeInfo::BACK_BUFFER,
+              .height = renodx::utils::resource::ResourceUpgradeInfo::BACK_BUFFER,
+          },
+          .usage_include = reshade::api::resource_usage::unordered_access
+                           | reshade::api::resource_usage::copy_dest,
+      });
+
       // Inject b13 (space0) even into D3D12 root signatures that already use push constants.
       renodx::mods::shader::force_pipeline_cloning = true;
       renodx::mods::shader::allow_multiple_push_constants = true;
@@ -1073,14 +1031,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::mods::shader::on_create_pipeline_layout = OnCreatePipelineLayoutFilter;
 
       reshade::register_event<reshade::addon_event::create_resource>(OnCreateSharedBackbufferResource);
-      reshade::register_event<reshade::addon_event::create_resource>(OnCreateD3D12ResourceDiagnostic);
-      reshade::register_event<reshade::addon_event::present>(OnPresentDiagnostic);
       reshade::register_event<reshade::addon_event::create_resource_view>(OnCreateSharedResourceView);
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchainInfo);
       break;
     case DLL_PROCESS_DETACH:
-      reshade::unregister_event<reshade::addon_event::present>(OnPresentDiagnostic);
-      reshade::unregister_event<reshade::addon_event::create_resource>(OnCreateD3D12ResourceDiagnostic);
+      reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchainInfo);
       reshade::unregister_event<reshade::addon_event::create_resource_view>(OnCreateSharedResourceView);
       reshade::unregister_event<reshade::addon_event::create_resource>(OnCreateSharedBackbufferResource);
@@ -1090,6 +1045,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+    reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
+  }
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
 
   return TRUE;
