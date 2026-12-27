@@ -1228,6 +1228,7 @@ inline void OnPresent(
     return;
   }
 
+  const std::unique_lock lock(data->mutex);
   const auto back_buffer_handle = swapchain->get_current_back_buffer().handle;
   auto pass_pointer = data->swapchain_proxy_passes.find(back_buffer_handle);
   renodx::utils::draw::SwapchainProxyPass* proxy_pass = nullptr;

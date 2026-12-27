@@ -1,13 +1,21 @@
 #define ImTextureID ImU64
 #define DEBUG_LEVEL_0
 
+#include <d3d12.h>
+#include <windows.h>
+
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
 #include <span>
 #include <sstream>
+#include <string>
+#include <system_error>
+#include <unordered_set>
 
 #include <deps/imgui/imgui.h>
 #include <include/reshade.hpp>
@@ -17,7 +25,11 @@
 #include "../../mods/shader.hpp"
 #include "../../mods/swapchain.hpp"
 #include "../../utils/bitwise.hpp"
+#include "../../utils/dlss_hook.hpp"
 #include "../../utils/format.hpp"
+#include "../../utils/hash.hpp"
+#include "../../utils/path.hpp"
+#include "../../utils/platform.hpp"
 #include "../../utils/settings.hpp"
 #include "./shared.h"
 
@@ -34,6 +46,22 @@ std::atomic<bool> g_display_info_valid = false;
 std::atomic<bool> g_display_hdr_enabled = false;
 std::atomic<float> g_detected_peak_nits = 0.f;
 std::atomic<float> g_detected_sdr_white_nits = 203.f;
+
+struct FgProxyState {
+  std::shared_mutex mutex;
+  uint32_t swapchain_width = 0u;
+  uint32_t swapchain_height = 0u;
+  bool d3d12_rgba16f_swapchain_active = false;
+  std::unordered_set<uint64_t> upgraded_resources;
+  std::unordered_set<uint64_t> logged_proxy_upgrades;
+  std::unordered_set<uint64_t> logged_proxy_views;
+  std::unordered_set<uint64_t> logged_diag_views;
+  std::unordered_set<uint64_t> logged_diag_pipelines;
+};
+
+FgProxyState g_fg_proxy_state = {};
+thread_local bool g_pending_fg_proxy_upgrade = false;
+bool g_dlss_hooks_attached = false;
 
 renodx::mods::shader::CustomShaders custom_shaders = {
     // Embedded compute tonemapper in bin_x64\xrDXR.dll (X-Ray DXR Path Tracing v0.2-beta)
@@ -226,15 +254,55 @@ bool OnCreatePipelineLayoutFilter(
   return allowed;
 }
 
-// Clears resource_upgrade_infos on non-D3D12 devices so -nodx12sc (D3D11 swapchain) never
-// clones D3D11 textures while D3D12 keeps the DLSS-G / FSR 3.1 FG proxy buffer upgrade.
-void OnInitDevice(reshade::api::device* device) {
-  if (device == nullptr || device->get_api() == reshade::api::device_api::d3d12) return;
-  renodx::utils::resource::upgrade::SetUpgradeInfos(device, {});
+bool IsPrimarySwapchainWindow(void* hwnd) {
+  if (hwnd == nullptr) return true;
+  auto* const window = static_cast<HWND>(hwnd);
+  return !renodx::utils::platform::IsToolWindow(window)
+         && !renodx::utils::platform::IsDummyWindow(window);
+}
+
+#if RESHADE_API_VERSION >= 17
+bool OnCreateSwapchain(
+    reshade::api::device_api /*device_api*/,
+    reshade::api::swapchain_desc& desc,
+    void* hwnd) {
+#else
+bool OnCreateSwapchain(reshade::api::swapchain_desc& desc, void* hwnd) {
+#endif
+  if (!renodx::utils::bitwise::HasFlag(
+          desc.back_buffer.usage,
+          reshade::api::resource_usage::render_target)) {
+    return false;
+  }
+  if (!IsPrimarySwapchainWindow(hwnd)) return false;
+  if (desc.back_buffer.texture.width != 0u && desc.back_buffer.texture.height != 0u) {
+    const std::unique_lock lock(g_fg_proxy_state.mutex);
+    g_fg_proxy_state.swapchain_width = desc.back_buffer.texture.width;
+    g_fg_proxy_state.swapchain_height = desc.back_buffer.texture.height;
+  }
+  return false;
 }
 
 void OnInitSwapchainInfo(reshade::api::swapchain* swapchain, bool /*resize*/) {
   if (swapchain == nullptr) return;
+
+  if (auto* device = swapchain->get_device();
+      device != nullptr && IsPrimarySwapchainWindow(swapchain->get_hwnd())) {
+    const auto back_buffer = swapchain->get_current_back_buffer();
+    if (back_buffer.handle != 0u) {
+      const auto back_buffer_desc = device->get_resource_desc(back_buffer);
+      if (back_buffer_desc.texture.width != 0u && back_buffer_desc.texture.height != 0u) {
+        const std::unique_lock lock(g_fg_proxy_state.mutex);
+        g_fg_proxy_state.swapchain_width = back_buffer_desc.texture.width;
+        g_fg_proxy_state.swapchain_height = back_buffer_desc.texture.height;
+        if (device->get_api() == reshade::api::device_api::d3d12) {
+          g_fg_proxy_state.d3d12_rgba16f_swapchain_active =
+              back_buffer_desc.texture.format == reshade::api::format::r16g16b16a16_float
+              || back_buffer_desc.texture.format == reshade::api::format::r16g16b16a16_typeless;
+        }
+      }
+    }
+  }
 
   const auto info = renodx::utils::swapchain::GetDisplayInfo(swapchain, false);
   if (info.output_desc.has_value()) {
@@ -246,6 +314,282 @@ void OnInitSwapchainInfo(reshade::api::swapchain* swapchain, bool /*resize*/) {
       g_detected_sdr_white_nits.store(std::round(info.sdr_white_nits), std::memory_order_relaxed);
     }
     g_display_info_valid.store(true, std::memory_order_relaxed);
+  }
+}
+
+// Upgrades exact swapchain-sized D3D12 R8G8B8A8_UNORM FG proxy textures in-place:
+// Streamline DLSS-G proxies (usage=0x1ccc) and AMD FSR 3.1 FG swapchain proxy (usage=0x1cc8).
+// Render-resolution textures (e.g. 2958x1664) are skipped.
+bool OnCreateFgProxyResource(
+    reshade::api::device* device,
+    reshade::api::resource_desc& desc,
+    reshade::api::subresource_data* /*initial_data*/,
+    reshade::api::resource_usage initial_state) {
+  g_pending_fg_proxy_upgrade = false;
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return false;
+  if (desc.type != reshade::api::resource_type::texture_2d) return false;
+  if (desc.texture.format != reshade::api::format::r8g8b8a8_unorm) return false;
+
+  const auto usage_bits = static_cast<uint32_t>(desc.usage);
+  if (usage_bits != 0x1CCCu && usage_bits != 0x1CC8u) return false;
+
+  uint32_t target_width = 0u;
+  uint32_t target_height = 0u;
+  {
+    const std::shared_lock lock(g_fg_proxy_state.mutex);
+    target_width = g_fg_proxy_state.swapchain_width;
+    target_height = g_fg_proxy_state.swapchain_height;
+  }
+  if (target_width == 0u || target_height == 0u) return false;
+  if (desc.texture.width != target_width || desc.texture.height != target_height) return false;
+
+  const auto old_format = desc.texture.format;
+  desc.texture.format = reshade::api::format::r16g16b16a16_float;
+  g_pending_fg_proxy_upgrade = true;
+
+  const uint64_t log_key = (static_cast<uint64_t>(desc.texture.width) << 48)
+                           ^ (static_cast<uint64_t>(desc.texture.height) << 32)
+                           ^ (static_cast<uint64_t>(usage_bits) << 16)
+                           ^ (static_cast<uint64_t>(initial_state) & 0xFFFFu);
+  bool should_log = false;
+  {
+    const std::unique_lock lock(g_fg_proxy_state.mutex);
+    should_log = g_fg_proxy_state.logged_proxy_upgrades.insert(log_key).second;
+  }
+  if (should_log) {
+    std::stringstream s;
+    s << "stalker_dxr::OnCreateFgProxyResource(Upgraded in-place "
+      << desc.texture.width << "x" << desc.texture.height
+      << " from " << old_format << " to " << desc.texture.format
+      << ", usage=0x" << std::hex << usage_bits
+      << ", flags=0x" << static_cast<uint32_t>(desc.flags)
+      << ", initial_state=0x" << static_cast<uint32_t>(initial_state) << std::dec << ")";
+    reshade::log::message(reshade::log::level::info, s.str().c_str());
+  }
+  return true;
+}
+
+void OnInitFgProxyResource(
+    reshade::api::device* device,
+    const reshade::api::resource_desc& /*desc*/,
+    const reshade::api::subresource_data* /*initial_data*/,
+    reshade::api::resource_usage /*initial_state*/,
+    reshade::api::resource resource) {
+  if (!g_pending_fg_proxy_upgrade) return;
+  g_pending_fg_proxy_upgrade = false;
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12 || resource.handle == 0u) return;
+
+  const std::unique_lock lock(g_fg_proxy_state.mutex);
+  g_fg_proxy_state.upgraded_resources.insert(resource.handle);
+}
+
+void OnDestroyFgProxyResource(reshade::api::device* device, reshade::api::resource resource) {
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12 || resource.handle == 0u) return;
+
+  const std::unique_lock lock(g_fg_proxy_state.mutex);
+  g_fg_proxy_state.upgraded_resources.erase(resource.handle);
+}
+
+bool OnCreateFgProxyResourceView(
+    reshade::api::device* device,
+    reshade::api::resource resource,
+    reshade::api::resource_usage usage_type,
+    reshade::api::resource_view_desc& desc) {
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12 || resource.handle == 0u) return false;
+  if (desc.format != reshade::api::format::r8g8b8a8_unorm) return false;
+
+  {
+    const std::shared_lock lock(g_fg_proxy_state.mutex);
+    if (!g_fg_proxy_state.upgraded_resources.contains(resource.handle)) return false;
+  }
+
+  const auto old_format = desc.format;
+  desc.format = reshade::api::format::r16g16b16a16_float;
+
+  const uint64_t log_key = (static_cast<uint64_t>(usage_type) << 32) | static_cast<uint64_t>(old_format);
+  bool should_log = false;
+  {
+    const std::unique_lock lock(g_fg_proxy_state.mutex);
+    should_log = g_fg_proxy_state.logged_proxy_views.insert(log_key).second;
+  }
+  if (should_log) {
+    std::stringstream s;
+    s << "stalker_dxr::OnCreateFgProxyResourceView(Upgraded view on resource="
+      << PRINT_PTR(resource.handle)
+      << " usage=0x" << std::hex << static_cast<uint32_t>(usage_type) << std::dec
+      << " from " << old_format << " to " << desc.format << ")";
+    reshade::log::message(reshade::log::level::info, s.str().c_str());
+  }
+  return true;
+}
+
+// Read-only diagnostic: logs once per unique RGBA8 view targeting a swapchain-sized
+// RGBA16F D3D12 resource (excluding tracked FG proxy resources already rewritten above).
+bool OnCreateD3D12DiagnosticResourceView(
+    reshade::api::device* device,
+    reshade::api::resource resource,
+    reshade::api::resource_usage usage_type,
+    reshade::api::resource_view_desc& desc) {
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12 || resource.handle == 0u) return false;
+  if (desc.format != reshade::api::format::r8g8b8a8_unorm
+      && desc.format != reshade::api::format::r8g8b8a8_unorm_srgb) {
+    return false;
+  }
+
+  uint32_t target_width = 0u;
+  uint32_t target_height = 0u;
+  {
+    const std::shared_lock lock(g_fg_proxy_state.mutex);
+    target_width = g_fg_proxy_state.swapchain_width;
+    target_height = g_fg_proxy_state.swapchain_height;
+  }
+  if (target_width == 0u || target_height == 0u) return false;
+
+  const auto resource_desc = device->get_resource_desc(resource);
+  if (resource_desc.type != reshade::api::resource_type::texture_2d) return false;
+  if (resource_desc.texture.width != target_width || resource_desc.texture.height != target_height) return false;
+  if (resource_desc.texture.format != reshade::api::format::r16g16b16a16_float
+      && resource_desc.texture.format != reshade::api::format::r16g16b16a16_typeless) {
+    return false;
+  }
+
+  const uint64_t log_key = (static_cast<uint64_t>(usage_type) << 48)
+                           ^ (static_cast<uint64_t>(desc.format) << 32)
+                           ^ (static_cast<uint64_t>(resource_desc.usage) << 8)
+                           ^ static_cast<uint64_t>(resource_desc.flags);
+  bool should_log = false;
+  {
+    const std::unique_lock lock(g_fg_proxy_state.mutex);
+    should_log = g_fg_proxy_state.logged_diag_views.insert(log_key).second;
+  }
+  if (should_log) {
+    std::stringstream s;
+    s << "stalker_dxr::OnCreateD3D12DiagnosticResourceView("
+      << resource_desc.texture.width << "x" << resource_desc.texture.height
+      << " view_type=" << desc.type
+      << " view_usage=0x" << std::hex << static_cast<uint32_t>(usage_type) << std::dec
+      << " view_format=" << desc.format
+      << " res_usage=0x" << std::hex << static_cast<uint32_t>(resource_desc.usage)
+      << " res_flags=0x" << static_cast<uint32_t>(resource_desc.flags) << std::dec << ")";
+    reshade::log::message(reshade::log::level::warning, s.str().c_str());
+  }
+  return false;
+}
+
+// Read-only diagnostic: logs once per unique D3D12 graphics PSO created with an RGBA8
+// render target format (helps confirm FSR 3.1 FG UI-composition callback mismatches).
+bool OnCreateD3D12DiagnosticPipeline(
+    reshade::api::device* device,
+    reshade::api::pipeline_layout /*layout*/,
+    uint32_t subobject_count,
+    const reshade::api::pipeline_subobject* subobjects) {
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return false;
+  if (subobjects == nullptr || subobject_count == 0u) return false;
+
+  uint32_t matched_slot = 0u;
+  uint32_t rt_count = 0u;
+  auto matched_format = reshade::api::format::unknown;
+  const reshade::api::shader_desc* vs_desc = nullptr;
+  const reshade::api::shader_desc* ps_desc = nullptr;
+
+  for (uint32_t i = 0u; i < subobject_count; ++i) {
+    const auto& subobject = subobjects[i];
+    switch (subobject.type) {
+      case reshade::api::pipeline_subobject_type::render_target_formats: {
+        if (subobject.data == nullptr || subobject.count == 0u) break;
+        const auto* formats = static_cast<const reshade::api::format*>(subobject.data);
+        for (uint32_t slot = 0u; slot < subobject.count; ++slot) {
+          if (formats[slot] == reshade::api::format::r8g8b8a8_unorm
+              || formats[slot] == reshade::api::format::r8g8b8a8_unorm_srgb) {
+            matched_slot = slot;
+            rt_count = subobject.count;
+            matched_format = formats[slot];
+            break;
+          }
+        }
+        break;
+      }
+      case reshade::api::pipeline_subobject_type::vertex_shader:
+        vs_desc = static_cast<const reshade::api::shader_desc*>(subobject.data);
+        break;
+      case reshade::api::pipeline_subobject_type::pixel_shader:
+        ps_desc = static_cast<const reshade::api::shader_desc*>(subobject.data);
+        break;
+      default:
+        break;
+    }
+  }
+  if (matched_format == reshade::api::format::unknown) return false;
+
+  uint32_t target_width = 0u;
+  uint32_t target_height = 0u;
+  bool d3d12_rgba16f = false;
+  {
+    const std::shared_lock lock(g_fg_proxy_state.mutex);
+    target_width = g_fg_proxy_state.swapchain_width;
+    target_height = g_fg_proxy_state.swapchain_height;
+    d3d12_rgba16f = g_fg_proxy_state.d3d12_rgba16f_swapchain_active;
+  }
+  if (target_width == 0u || target_height == 0u) return false;
+
+  const uint32_t vs_hash = (vs_desc != nullptr && vs_desc->code != nullptr && vs_desc->code_size != 0u)
+                               ? renodx::utils::hash::ComputeCRC32(
+                                     static_cast<const uint8_t*>(vs_desc->code),
+                                     vs_desc->code_size)
+                               : 0u;
+  const uint32_t ps_hash = (ps_desc != nullptr && ps_desc->code != nullptr && ps_desc->code_size != 0u)
+                               ? renodx::utils::hash::ComputeCRC32(
+                                     static_cast<const uint8_t*>(ps_desc->code),
+                                     ps_desc->code_size)
+                               : 0u;
+
+  const uint64_t log_key = (static_cast<uint64_t>(vs_hash) << 32)
+                           ^ static_cast<uint64_t>(ps_hash)
+                           ^ (static_cast<uint64_t>(matched_slot) << 16)
+                           ^ (static_cast<uint64_t>(rt_count) << 8)
+                           ^ static_cast<uint64_t>(matched_format);
+  bool should_log = false;
+  {
+    const std::unique_lock lock(g_fg_proxy_state.mutex);
+    should_log = g_fg_proxy_state.logged_diag_pipelines.insert(log_key).second;
+  }
+  if (should_log) {
+    std::stringstream s;
+    s << "stalker_dxr::OnCreateD3D12DiagnosticPipeline("
+      << "rt_slot=" << matched_slot
+      << " rt_count=" << rt_count
+      << " format=" << matched_format
+      << " vs=0x" << std::hex << vs_hash
+      << " ps=0x" << ps_hash << std::dec
+      << " swapchain=" << target_width << "x" << target_height
+      << " d3d12_rgba16f=" << (d3d12_rgba16f ? "true" : "false") << ")";
+    reshade::log::message(reshade::log::level::warning, s.str().c_str());
+  }
+  return false;
+}
+
+void OnOverrideDlssgOptions(const sl::ViewportHandle& /*viewport*/, sl::DLSSGOptions& options) {
+  if (options.colorBufferFormat == 0u
+      && options.hudLessBufferFormat == 0u
+      && options.uiBufferFormat == 0u) {
+    return;
+  }
+
+  const uint32_t old_color_format = options.colorBufferFormat;
+  const uint32_t old_hudless_format = options.hudLessBufferFormat;
+  options.colorBufferFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  options.hudLessBufferFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+  static std::atomic<bool> logged = false;
+  if (!logged.exchange(true, std::memory_order_relaxed)) {
+    std::stringstream s;
+    s << "stalker_dxr::OnOverrideDlssgOptions(Overrode sl::DLSSGOptions"
+      << " colorBufferFormat=0x" << std::hex << old_color_format
+      << "->0x" << options.colorBufferFormat
+      << " hudLessBufferFormat=0x" << old_hudless_format
+      << "->0x" << options.hudLessBufferFormat
+      << " uiBufferFormat=0x" << options.uiBufferFormat << std::dec << ")";
+    reshade::log::message(reshade::log::level::info, s.str().c_str());
   }
 }
 
@@ -983,11 +1327,10 @@ extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION =
 
 BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   switch (fdw_reason) {
-    case DLL_PROCESS_ATTACH:
+    case DLL_PROCESS_ATTACH: {
       if (!reshade::register_addon(h_module)) return FALSE;
 
       renodx::mods::swapchain::use_resource_cloning = true;
-      renodx::mods::swapchain::use_resource_cloning_dx12_only = true;
       renodx::mods::swapchain::prevent_multiple_flip_swapchains_per_window = false;
       renodx::mods::swapchain::swap_chain_proxy_shaders = {
           {
@@ -1008,21 +1351,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::mods::swapchain::expected_constant_buffer_index = 13;
       renodx::mods::swapchain::expected_constant_buffer_space = 0;
 
-      // Upgrade swapchain-sized D3D12 R8G8B8A8_UNORM proxy/interpolation buffers created by
-      // Streamline DLSS-G (usage=0x1ccc) and AMD FSR 3.1 FG (usage=0x1cc8) to R16G16B16A16_FLOAT,
-      // while leaving internal render-resolution textures untouched.
-      renodx::mods::swapchain::resource_upgrade_infos.push_back({
-          .old_format = reshade::api::format::r8g8b8a8_unorm,
-          .new_format = reshade::api::format::r16g16b16a16_float,
-          .use_resource_view_cloning = true,
-          .dimensions = {
-              .width = renodx::utils::resource::ResourceUpgradeInfo::BACK_BUFFER,
-              .height = renodx::utils::resource::ResourceUpgradeInfo::BACK_BUFFER,
-          },
-          .usage_include = reshade::api::resource_usage::unordered_access
-                           | reshade::api::resource_usage::copy_dest,
-      });
-
       // Inject b13 (space0) even into D3D12 root signatures that already use push constants.
       renodx::mods::shader::force_pipeline_cloning = true;
       renodx::mods::shader::allow_multiple_push_constants = true;
@@ -1030,24 +1358,95 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::mods::shader::expected_constant_buffer_space = 0;
       renodx::mods::shader::on_create_pipeline_layout = OnCreatePipelineLayoutFilter;
 
-      reshade::register_event<reshade::addon_event::create_resource>(OnCreateSharedBackbufferResource);
-      reshade::register_event<reshade::addon_event::create_resource_view>(OnCreateSharedResourceView);
+      renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
+
+      // Pre-load sl.interposer.dll before dlss_hook::Use because this addon loads during
+      // D3D11CreateDevice before xrDXR.dll loads Streamline. Hook nvngx_dlss.dll (not
+      // nvngx_dlssg.dll, which receives native interfaces from sl.dlss_g.dll, and not
+      // sl.dlss_g.dll, which has no NGX exports).
+      const auto exe_base = renodx::utils::path::GetExecutableBasePath();
+      const std::string configured_streamline = renodx::utils::settings::ReadGlobalString("StreamlinePath");
+      const std::string configured_dlss = renodx::utils::settings::ReadGlobalString("DLSSPath");
+      const std::filesystem::path streamline_path =
+          configured_streamline.empty()
+              ? (exe_base / L"sl.interposer.dll")
+              : std::filesystem::path(configured_streamline);
+      const std::filesystem::path dlss_path =
+          configured_dlss.empty()
+              ? (exe_base / L"nvngx_dlss.dll")
+              : std::filesystem::path(configured_dlss);
+
+      std::error_code ec;
+      HMODULE sl_interposer_module = GetModuleHandleW(L"sl.interposer.dll");
+      if (sl_interposer_module == nullptr && std::filesystem::exists(streamline_path, ec)) {
+        const DWORD load_flags = streamline_path.is_absolute()
+                                     ? (LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+                                     : 0u;
+        sl_interposer_module = LoadLibraryExW(streamline_path.c_str(), nullptr, load_flags);
+      }
+      ec.clear();
+      HMODULE nvngx_dlss_module = GetModuleHandleW(L"nvngx_dlss.dll");
+      if (nvngx_dlss_module == nullptr && std::filesystem::exists(dlss_path, ec)) {
+        const DWORD load_flags = dlss_path.is_absolute()
+                                     ? (LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+                                     : 0u;
+        nvngx_dlss_module = LoadLibraryExW(dlss_path.c_str(), nullptr, load_flags);
+      }
+
+      renodx::utils::dlss_hook::streamline_interposer_file_path =
+          (sl_interposer_module != nullptr) ? "sl.interposer.dll" : configured_streamline;
+      renodx::utils::dlss_hook::nvngx_dlss_file_path =
+          (nvngx_dlss_module != nullptr)
+              ? "nvngx_dlss.dll"
+              : (configured_dlss.empty() ? "nvngx_dlss.dll" : configured_dlss);
+
+      if (sl_interposer_module != nullptr) {
+        renodx::utils::streamline::v2::override_dlssg_set_options = &OnOverrideDlssgOptions;
+        renodx::utils::dlss_hook::Use(DLL_PROCESS_ATTACH);
+        g_dlss_hooks_attached = true;
+        reshade::log::message(
+            reshade::log::level::info,
+            "stalker_dxr::DllMain(Installed Streamline DLSS-G options hook on sl.interposer.dll)");
+      } else {
+        reshade::log::message(
+            reshade::log::level::info,
+            "stalker_dxr::DllMain(sl.interposer.dll not present; skipping DLSS-G options hook)");
+      }
+
+      reshade::register_event<reshade::addon_event::create_swapchain>(OnCreateSwapchain);
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchainInfo);
+      reshade::register_event<reshade::addon_event::create_resource>(OnCreateSharedBackbufferResource);
+      reshade::register_event<reshade::addon_event::create_resource>(OnCreateFgProxyResource);
+      reshade::register_event<reshade::addon_event::init_resource>(OnInitFgProxyResource);
+      reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyFgProxyResource);
+      reshade::register_event<reshade::addon_event::create_resource_view>(OnCreateFgProxyResourceView);
+      reshade::register_event<reshade::addon_event::create_resource_view>(OnCreateD3D12DiagnosticResourceView);
+      reshade::register_event<reshade::addon_event::create_resource_view>(OnCreateSharedResourceView);
+      reshade::register_event<reshade::addon_event::create_pipeline>(OnCreateD3D12DiagnosticPipeline);
       break;
+    }
     case DLL_PROCESS_DETACH:
-      reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
-      reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchainInfo);
+      reshade::unregister_event<reshade::addon_event::create_pipeline>(OnCreateD3D12DiagnosticPipeline);
       reshade::unregister_event<reshade::addon_event::create_resource_view>(OnCreateSharedResourceView);
+      reshade::unregister_event<reshade::addon_event::create_resource_view>(OnCreateD3D12DiagnosticResourceView);
+      reshade::unregister_event<reshade::addon_event::create_resource_view>(OnCreateFgProxyResourceView);
+      reshade::unregister_event<reshade::addon_event::destroy_resource>(OnDestroyFgProxyResource);
+      reshade::unregister_event<reshade::addon_event::init_resource>(OnInitFgProxyResource);
+      reshade::unregister_event<reshade::addon_event::create_resource>(OnCreateFgProxyResource);
       reshade::unregister_event<reshade::addon_event::create_resource>(OnCreateSharedBackbufferResource);
+      reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchainInfo);
+      reshade::unregister_event<reshade::addon_event::create_swapchain>(OnCreateSwapchain);
+      if (g_dlss_hooks_attached) {
+        renodx::utils::streamline::v2::override_dlssg_set_options = nullptr;
+        renodx::utils::dlss_hook::Use(DLL_PROCESS_DETACH);
+        g_dlss_hooks_attached = false;
+      }
+      renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
       reshade::unregister_addon(h_module);
       break;
   }
 
-  renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
-  if (fdw_reason == DLL_PROCESS_ATTACH) {
-    reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
-  }
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
 
   return TRUE;
