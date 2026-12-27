@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <set>
 #include <shared_mutex>
@@ -124,6 +125,10 @@ bool OnCreateSharedResourceView(
   if (device == nullptr || resource.handle == 0u) return false;
   const auto api = device->get_api();
   if (api != reshade::api::device_api::d3d11 && api != reshade::api::device_api::d3d12) return false;
+  if (desc.type != reshade::api::resource_view_type::texture_2d
+      && desc.type != reshade::api::resource_view_type::texture_2d_array) {
+    return false;
+  }
   if (desc.format != reshade::api::format::r8g8b8a8_unorm
       && desc.format != reshade::api::format::r8g8b8a8_unorm_srgb
       && desc.format != reshade::api::format::r8g8b8a8_typeless) {
@@ -157,7 +162,7 @@ bool OnCreateSharedResourceView(
 bool OnCreatePipelineLayoutFilter(
     reshade::api::device* device,
     std::span<reshade::api::pipeline_layout_param> params) {
-  if (device->get_api() != reshade::api::device_api::d3d12) return true;
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return true;
 
   uint32_t cbv_index = 0u;
   uint32_t root_dwords = 0u;
@@ -170,7 +175,8 @@ bool OnCreatePipelineLayoutFilter(
   for (const auto& param : params) {
     switch (param.type) {
       case reshade::api::pipeline_layout_param_type::descriptor_table:
-        if (param.descriptor_table.count != 0u && param.descriptor_table.ranges[0].count != 0u) ++root_dwords;
+        if (param.descriptor_table.count == 0u || param.descriptor_table.ranges == nullptr) break;
+        if (param.descriptor_table.ranges[0].count != 0u) ++root_dwords;
         for (uint32_t i = 0u; i < param.descriptor_table.count; ++i) {
           const auto& range = param.descriptor_table.ranges[i];
           if (range.type == reshade::api::descriptor_type::constant_buffer
@@ -204,9 +210,10 @@ bool OnCreatePipelineLayoutFilter(
       case reshade::api::pipeline_layout_param_type::descriptor_table_with_static_samplers:
       case reshade::api::pipeline_layout_param_type::push_descriptors_with_static_samplers: {
         const auto& table = param.descriptor_table_with_static_samplers;
+        if (table.count == 0u || table.ranges == nullptr) break;
         const bool is_pdss = param.type == reshade::api::pipeline_layout_param_type::push_descriptors_with_static_samplers;
-        if (is_pdss && table.count != 0u && table.ranges[0].static_samplers != nullptr) break;  // static sampler param: 0 DWORDs
-        if (table.count != 0u && table.ranges[0].count != 0u) {
+        if (is_pdss && table.ranges[0].static_samplers != nullptr) break;  // static sampler param: 0 DWORDs
+        if (table.ranges[0].count != 0u) {
           if (is_pdss && table.count == 1u && table.ranges[0].count == 1u && table.ranges[0].binding == 0u) {
             root_dwords += is_root_view_type(table.ranges[0].type) ? 2u : 1u;
           } else {
@@ -396,6 +403,10 @@ bool OnCreateFgProxyResourceView(
     reshade::api::resource_usage usage_type,
     reshade::api::resource_view_desc& desc) {
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12 || resource.handle == 0u) return false;
+  if (desc.type != reshade::api::resource_view_type::texture_2d
+      && desc.type != reshade::api::resource_view_type::texture_2d_array) {
+    return false;
+  }
   if (desc.format != reshade::api::format::r8g8b8a8_unorm) return false;
 
   {
@@ -431,6 +442,10 @@ bool OnCreateD3D12DiagnosticResourceView(
     reshade::api::resource_usage usage_type,
     reshade::api::resource_view_desc& desc) {
   if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12 || resource.handle == 0u) return false;
+  if (desc.type != reshade::api::resource_view_type::texture_2d
+      && desc.type != reshade::api::resource_view_type::texture_2d_array) {
+    return false;
+  }
   if (desc.format != reshade::api::format::r8g8b8a8_unorm
       && desc.format != reshade::api::format::r8g8b8a8_unorm_srgb) {
     return false;
@@ -510,10 +525,14 @@ bool OnCreateD3D12DiagnosticPipeline(
         break;
       }
       case reshade::api::pipeline_subobject_type::vertex_shader:
-        vs_desc = static_cast<const reshade::api::shader_desc*>(subobject.data);
+        if (subobject.data != nullptr && subobject.count != 0u) {
+          vs_desc = static_cast<const reshade::api::shader_desc*>(subobject.data);
+        }
         break;
       case reshade::api::pipeline_subobject_type::pixel_shader:
-        ps_desc = static_cast<const reshade::api::shader_desc*>(subobject.data);
+        if (subobject.data != nullptr && subobject.count != 0u) {
+          ps_desc = static_cast<const reshade::api::shader_desc*>(subobject.data);
+        }
         break;
       default:
         break;
@@ -1360,57 +1379,75 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
       renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
 
-      // Pre-load sl.interposer.dll before dlss_hook::Use because this addon loads during
-      // D3D11CreateDevice before xrDXR.dll loads Streamline. Hook nvngx_dlss.dll (not
-      // nvngx_dlssg.dll, which receives native interfaces from sl.dlss_g.dll, and not
-      // sl.dlss_g.dll, which has no NGX exports).
+      // Only load sl.interposer.dll and attach dlss_hook when DLSS-G (fgBackend=2) is
+      // selected in dxr_settings.ini. When fgBackend=0 (DLSS-RR only) or fgBackend=3
+      // (FSR 3.1 FG), leave Streamline and NGX completely unhooked to avoid interfering
+      // with ReShade D3D12 proxy interfaces inside NVSDK_NGX_D3D12_EvaluateFeature.
       const auto exe_base = renodx::utils::path::GetExecutableBasePath();
-      const std::string configured_streamline = renodx::utils::settings::ReadGlobalString("StreamlinePath");
-      const std::string configured_dlss = renodx::utils::settings::ReadGlobalString("DLSSPath");
-      const std::filesystem::path streamline_path =
-          configured_streamline.empty()
-              ? (exe_base / L"sl.interposer.dll")
-              : std::filesystem::path(configured_streamline);
-      const std::filesystem::path dlss_path =
-          configured_dlss.empty()
-              ? (exe_base / L"nvngx_dlss.dll")
-              : std::filesystem::path(configured_dlss);
-
-      std::error_code ec;
-      HMODULE sl_interposer_module = GetModuleHandleW(L"sl.interposer.dll");
-      if (sl_interposer_module == nullptr && std::filesystem::exists(streamline_path, ec)) {
-        const DWORD load_flags = streamline_path.is_absolute()
-                                     ? (LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
-                                     : 0u;
-        sl_interposer_module = LoadLibraryExW(streamline_path.c_str(), nullptr, load_flags);
-      }
-      ec.clear();
-      HMODULE nvngx_dlss_module = GetModuleHandleW(L"nvngx_dlss.dll");
-      if (nvngx_dlss_module == nullptr && std::filesystem::exists(dlss_path, ec)) {
-        const DWORD load_flags = dlss_path.is_absolute()
-                                     ? (LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
-                                     : 0u;
-        nvngx_dlss_module = LoadLibraryExW(dlss_path.c_str(), nullptr, load_flags);
+      bool dlssg_enabled = false;
+      if (std::ifstream settings_file(exe_base / L"dxr_settings.ini"); settings_file.is_open()) {
+        std::string line;
+        while (std::getline(settings_file, line)) {
+          if (line.rfind("fgBackend=", 0) == 0) {
+            dlssg_enabled = (line.size() >= 11 && line[10] == '2'
+                             && (line.size() == 11 || line[11] == '\r' || line[11] == ' ' || line[11] == '\t'));
+            break;
+          }
+        }
       }
 
-      renodx::utils::dlss_hook::streamline_interposer_file_path =
-          (sl_interposer_module != nullptr) ? "sl.interposer.dll" : configured_streamline;
-      renodx::utils::dlss_hook::nvngx_dlss_file_path =
-          (nvngx_dlss_module != nullptr)
-              ? "nvngx_dlss.dll"
-              : (configured_dlss.empty() ? "nvngx_dlss.dll" : configured_dlss);
+      if (dlssg_enabled) {
+        const std::string configured_streamline = renodx::utils::settings::ReadGlobalString("StreamlinePath");
+        const std::string configured_dlss = renodx::utils::settings::ReadGlobalString("DLSSPath");
+        const std::filesystem::path streamline_path =
+            configured_streamline.empty()
+                ? (exe_base / L"sl.interposer.dll")
+                : std::filesystem::path(configured_streamline);
+        const std::filesystem::path dlss_path =
+            configured_dlss.empty()
+                ? (exe_base / L"nvngx_dlss.dll")
+                : std::filesystem::path(configured_dlss);
 
-      if (sl_interposer_module != nullptr) {
-        renodx::utils::streamline::v2::override_dlssg_set_options = &OnOverrideDlssgOptions;
-        renodx::utils::dlss_hook::Use(DLL_PROCESS_ATTACH);
-        g_dlss_hooks_attached = true;
-        reshade::log::message(
-            reshade::log::level::info,
-            "stalker_dxr::DllMain(Installed Streamline DLSS-G options hook on sl.interposer.dll)");
+        std::error_code ec;
+        HMODULE sl_interposer_module = GetModuleHandleW(L"sl.interposer.dll");
+        if (sl_interposer_module == nullptr && std::filesystem::exists(streamline_path, ec)) {
+          const DWORD load_flags = streamline_path.is_absolute()
+                                       ? (LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+                                       : 0u;
+          sl_interposer_module = LoadLibraryExW(streamline_path.c_str(), nullptr, load_flags);
+        }
+        ec.clear();
+        HMODULE nvngx_dlss_module = GetModuleHandleW(L"nvngx_dlss.dll");
+        if (nvngx_dlss_module == nullptr && std::filesystem::exists(dlss_path, ec)) {
+          const DWORD load_flags = dlss_path.is_absolute()
+                                       ? (LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+                                       : 0u;
+          nvngx_dlss_module = LoadLibraryExW(dlss_path.c_str(), nullptr, load_flags);
+        }
+
+        renodx::utils::dlss_hook::streamline_interposer_file_path =
+            (sl_interposer_module != nullptr) ? "sl.interposer.dll" : configured_streamline;
+        renodx::utils::dlss_hook::nvngx_dlss_file_path =
+            (nvngx_dlss_module != nullptr)
+                ? "nvngx_dlss.dll"
+                : (configured_dlss.empty() ? "nvngx_dlss.dll" : configured_dlss);
+
+        if (sl_interposer_module != nullptr) {
+          renodx::utils::streamline::v2::override_dlssg_set_options = &OnOverrideDlssgOptions;
+          renodx::utils::dlss_hook::Use(DLL_PROCESS_ATTACH);
+          g_dlss_hooks_attached = true;
+          reshade::log::message(
+              reshade::log::level::info,
+              "stalker_dxr::DllMain(Installed Streamline DLSS-G options hook on sl.interposer.dll)");
+        } else {
+          reshade::log::message(
+              reshade::log::level::info,
+              "stalker_dxr::DllMain(sl.interposer.dll not present; skipping DLSS-G options hook)");
+        }
       } else {
         reshade::log::message(
             reshade::log::level::info,
-            "stalker_dxr::DllMain(sl.interposer.dll not present; skipping DLSS-G options hook)");
+            "stalker_dxr::DllMain(fgBackend!=2 in dxr_settings.ini; skipping Streamline/DLSS hooks)");
       }
 
       reshade::register_event<reshade::addon_event::create_swapchain>(OnCreateSwapchain);
